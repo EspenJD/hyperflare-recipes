@@ -105,14 +105,14 @@ RECIPE = Recipe(
             plain_ranks=_HY4_RANKS,
         ),
     ),
-    context=65536,
+    context=131072,
     page_tokens=128,
     ranks=_HY4_RANKS,
     plain_ranks=_HY4_RANKS,
     parameters=Hy4FlashParameters(
-        max_concurrency=4,
+        max_concurrency=8,
         max_concurrency_limit=16,
         prefill_chunk=2048,
-        speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=5, token_capacity=24),
+        speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=5, token_capacity=32),
     ),
 )
