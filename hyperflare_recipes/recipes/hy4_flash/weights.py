@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Direct TP2 weight loader for Hy4-flash EXL3 Q1 into HyperFlare CoreStorage."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+from safetensors import safe_open
+import torch
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from ignition.preparation.persistent import (
+    allocated_tensor_bytes,
+    persistent_copy,
+    persistent_empty,
+    persistent_zeros,
+)
+from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+from .config import ModelConfig
+
+
+@dataclass(frozen=True)
+class EXL3ExpertsWeight:
+    """Contiguous TP2-channel-sharded EXL3 routed experts for one MoE layer."""
+    K: int
+    num_experts: int
+    in_features: int
+    local_inter: int
+    out_features: int
+    # Backing persistent buffers (keep alive so CoreStorage preserves them)
+    g_trellis: torch.Tensor
+    g_suh: torch.Tensor
+    g_svh: torch.Tensor
+    u_trellis: torch.Tensor
+    u_suh: torch.Tensor
+    u_svh: torch.Tensor
+    d_trellis: torch.Tensor
+    d_suh: torch.Tensor
+    d_svh: torch.Tensor
+    # Device int64[num_experts] pointer tables (stable virtual addresses in CoreStorage)
+    ptrs_g_trellis: torch.Tensor
+    ptrs_g_suh: torch.Tensor
+    ptrs_g_svh: torch.Tensor
+    ptrs_u_trellis: torch.Tensor
+    ptrs_u_suh: torch.Tensor
+    ptrs_u_svh: torch.Tensor
+    ptrs_d_trellis: torch.Tensor
+    ptrs_d_suh: torch.Tensor
+    ptrs_d_svh: torch.Tensor
+
+
+@dataclass(frozen=True)
+class EngramLayerWeight:
+    layer_idx: int
+    in_host_ram: bool
+    table_mem: torch.Tensor          # (local_rows, 98) uint8 (CUDA VRAM or UVA mapped host)
+    host_region: Any                 # HostRegion handle when in_host_ram else None
+    lookup_table: torch.Tensor       # (vocab_map,) int64 CUDA
+    multipliers: torch.Tensor        # (3,) int64 CUDA
+    local_primes: torch.Tensor       # (local_heads,) int64 CUDA
+    local_offsets: torch.Tensor      # (local_heads,) int64 CUDA
+    local_head_start: int
+    local_head_count: int
+    head_norm: torch.Tensor          # (local_heads, 96) BF16 CUDA
+    value_w: torch.Tensor            # (3072, 1536) BF16 CUDA
+    value_b: torch.Tensor            # (3072,) BF16 CUDA
+    pre_gamma: torch.Tensor          # (3072,) or (1,) BF16 CUDA
+    key_w: torch.Tensor              # (4, 3072, 1536) BF16 CUDA
+    key_b: torch.Tensor              # (4, 3072) BF16 CUDA
+    norm_key: torch.Tensor           # (4, 3072) BF16 CUDA
+    norm_query: torch.Tensor         # (4, 3072) BF16 CUDA
+    hc_scale: torch.Tensor           # (4, ...) BF16 CUDA
+
+
+@dataclass(frozen=True)
+class ModelWeights:
+    config: ModelConfig
+    shard: TensorParallelShard
+    embedding: torch.Tensor          # (vocab, 3072) BF16
+    hc_head_fn: torch.Tensor         # (4, 12288) FP32
+    hc_head_base: torch.Tensor       # (4,) FP32
+    hc_head_scale: torch.Tensor      # (1,) FP32
+    norm: torch.Tensor               # (3072,) BF16
+    head: torch.Tensor               # (local_vocab, 3072) FP16
+    layers: tuple[dict[str, Any], ...]
+    engrams: dict[int, EngramLayerWeight]
+    allocated_bytes: int
+    mapped_host_bytes: int
+    draft: Any = None
+
+    @classmethod
+    def load(
+        cls,
+        snapshot: str | Path,
+        device: torch.device,
+        *,
+        shard: TensorParallelShard = TensorParallelShard(0, 1),
+        core_storage=None,
+        layer_subset: tuple[int, ...] | None = None,
+        host_engram_layers: tuple[int, ...] = (31,),
+        progress=None,
+    ) -> "ModelWeights":
+        root = Path(snapshot).resolve()
+        config = ModelConfig.load(root)
+        index = json.loads((root / "model.safetensors.index.json").read_text())
+        weight_map: dict[str, str] = index["weight_map"]
+        handles: dict[str, Any] = {}
+
+        def get_handle(filename: str):
+            h = handles.get(filename)
+            if h is None:
+                h = safe_open(str(root / filename), framework="pt", device="cpu")
+                handles[filename] = h
+            return h
+
+        def read_cpu(key: str, slc=None) -> torch.Tensor:
+            h = get_handle(weight_map[key])
+            if slc is None:
+                return h.get_tensor(key)
+            return h.get_slice(key)[slc]
+
+        def alloc_weight(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            t = torch.empty(shape, dtype=dtype, device=device)
+            record_numeric_tensor(t)
+            return t
+
+        def to_dev(t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+            if dtype is not None and t.dtype != dtype:
+                t = t.to(dtype)
+            t = t.contiguous()
+            out = persistent_copy(t.to(device=device))
+            record_numeric_tensor(out)
+            return out
+
+        def ptr_table(tensor: torch.Tensor) -> torch.Tensor:
+            n = tensor.shape[0]
+            stride_bytes = tensor.stride(0) * tensor.element_size()
+            base = tensor.data_ptr()
+            ptrs = torch.tensor(
+                [base + i * stride_bytes for i in range(n)],
+                dtype=torch.int64,
+                device=device,
+            )
+            return persistent_copy(ptrs)
+
+        before = allocated_tensor_bytes(device)
+        mapped_host_bytes = 0
+
+        try:
+            embedding = to_dev(read_cpu("model.embed_tokens.weight"), torch.bfloat16)
+            hc_head_fn = to_dev(read_cpu("model.hc_head.hc_head_fn"), torch.float32)
+            hc_head_base = to_dev(read_cpu("model.hc_head.hc_head_base"), torch.float32)
+            hc_head_scale = to_dev(read_cpu("model.hc_head.hc_head_scale"), torch.float32)
+            norm = to_dev(read_cpu("model.norm.weight"), torch.bfloat16)
+            v0, v1, _ = config.vocabulary_partition(shard)
+            head = to_dev(read_cpu("lm_head.weight", (slice(v0, v1), slice(None))), torch.float16)
+
+            target_layers = range(config.num_layers) if layer_subset is None else layer_subset
+            layers_list: list[dict[str, Any]] = []
+            engrams: dict[int, EngramLayerWeight] = {}
+
+            for i in target_layers:
+                p = f"model.layers.{i}"
+                a = f"{p}.self_attn"
+                m = f"{p}.mlp"
+                is_idx = config.is_indexed(i)
+                h0, h1 = config.head_range(i, shard)
+                lh = h1 - h0
+                nope = config.qk_nope_head_dim
+                rope = config.qk_rope_head_dim
+                vd = config.v_head_dim
+                kv_rank = config.kv_lora_rank
+
+                layer: dict[str, Any] = {
+                    "index": i,
+                    "is_indexed": is_idx,
+                    "is_dense_mlp": config.is_dense_mlp(i),
+                    "hc_attn_fn": to_dev(read_cpu(f"{p}.hc_attn_layer.hc_pre.hc_fn"), torch.float32),
+                    "hc_attn_base": to_dev(read_cpu(f"{p}.hc_attn_layer.hc_pre.hc_base"), torch.float32),
+                    "hc_attn_scale": to_dev(read_cpu(f"{p}.hc_attn_layer.hc_pre.hc_scale"), torch.float32),
+                    "hc_mlp_fn": to_dev(read_cpu(f"{p}.hc_mlp_layer.hc_pre.hc_fn"), torch.float32),
+                    "hc_mlp_base": to_dev(read_cpu(f"{p}.hc_mlp_layer.hc_pre.hc_base"), torch.float32),
+                    "hc_mlp_scale": to_dev(read_cpu(f"{p}.hc_mlp_layer.hc_pre.hc_scale"), torch.float32),
+                    "input_layernorm": to_dev(read_cpu(f"{p}.input_layernorm.weight"), torch.bfloat16),
+                    "post_attention_layernorm": to_dev(read_cpu(f"{p}.post_attention_layernorm.weight"), torch.bfloat16),
+                    # Attention
+                    "q_a_proj": to_dev(read_cpu(f"{a}.q_a_proj.weight"), torch.float16),
+                    "q_a_layernorm": to_dev(read_cpu(f"{a}.q_a_layernorm.weight"), torch.bfloat16),
+                    "q_b_proj": to_dev(
+                        read_cpu(f"{a}.q_b_proj.weight", (slice(h0 * (nope + rope), h1 * (nope + rope)), slice(None))),
+                        torch.float16,
+                    ),
+                    # Slice trailing zero-padding (640 -> 576 = kv_lora_rank + qk_rope_head_dim)
+                    "kv_a_proj": to_dev(
+                        read_cpu(f"{a}.kv_a_proj_with_mqa.weight", (slice(0, kv_rank + rope), slice(None))),
+                        torch.float16,
+                    ),
+                    "kv_a_layernorm": to_dev(read_cpu(f"{a}.kv_a_layernorm.weight"), torch.bfloat16),
+                    "linear_gate": to_dev(
+                        read_cpu(f"{a}.linear_gate.weight", (slice(h0 * vd, h1 * vd), slice(None))),
+                        torch.float16,
+                    ),
+                    "o_proj": to_dev(
+                        read_cpu(f"{a}.o_proj.weight", (slice(None), slice(h0 * vd, h1 * vd))),
+                        torch.float16,
+                    ),
+                    "post_proj_norm": to_dev(read_cpu(f"{a}.post_proj_norm.weight"), torch.bfloat16),
+                    "sinks": to_dev(read_cpu(f"{a}.learnable_sink_param", slice(h0, h1)), torch.float32),
+                }
+
+                # Split kv_b_proj into absorbed w_uk (lh, nope, kv_rank) and w_uv (lh, kv_rank, vd)
+                kv_b = read_cpu(
+                    f"{a}.kv_b_proj.weight",
+                    (slice(h0 * (nope + vd), h1 * (nope + vd)), slice(None)),
+                ).view(lh, nope + vd, kv_rank)
+                layer["w_uk"] = to_dev(kv_b[:, :nope, :], torch.float16)
+                layer["w_uv"] = to_dev(kv_b[:, nope:, :].transpose(1, 2), torch.float16)
+
+                if is_idx:
+                    c = f"{a}.compressed_indexer"
+                    layer["ix_q"] = to_dev(read_cpu(f"{c}.query_projection.weight"), torch.float16)
+                    layer["ix_hw"] = to_dev(read_cpu(f"{c}.head_weight_projection.weight"), torch.float16)
+                    layer["ix_tk"] = to_dev(read_cpu(f"{c}.token_key_projection.weight"), torch.float16)
+                    layer["ix_tk_norm"] = to_dev(read_cpu(f"{c}.token_key_norm.weight"), torch.bfloat16)
+                    layer["ix_kv"] = to_dev(read_cpu(f"{c}.key_value_projection.weight"), torch.float32)
+                    layer["ix_kg"] = to_dev(read_cpu(f"{c}.key_gate_projection.weight"), torch.float32)
+                    layer["ix_ape"] = to_dev(read_cpu(f"{c}.intra_group_ape"), torch.float32)
+                    layer["ix_k_norm"] = to_dev(read_cpu(f"{c}.key_norm.weight"), torch.float32)
+
+                if config.is_dense_mlp(i):
+                    d0, d1 = config.dense_intermediate_range(shard)
+                    layer["mlp_gate"] = to_dev(read_cpu(f"{m}.gate_proj.weight", (slice(d0, d1), slice(None))), torch.float16)
+                    layer["mlp_up"] = to_dev(read_cpu(f"{m}.up_proj.weight", (slice(d0, d1), slice(None))), torch.float16)
+                    layer["mlp_down"] = to_dev(read_cpu(f"{m}.down_proj.weight", (slice(None), slice(d0, d1))), torch.float16)
+                    layer["mlp_post_norm"] = to_dev(read_cpu(f"{m}.post_fc2_norm.weight"), torch.bfloat16)
+                else:
+                    layer["router_w"] = to_dev(read_cpu(f"{m}.gate.weight"), torch.float16)
+                    layer["router_w_t"] = to_dev(read_cpu(f"{m}.gate.weight").t(), torch.float16)
+                    layer["router_bias"] = to_dev(read_cpu(f"{m}.gate.e_score_correction_bias"), torch.float32)
+                    layer["latent_in"] = to_dev(read_cpu(f"{m}.routed_expert_down_proj.weight"), torch.float16)
+                    layer["latent_out"] = to_dev(read_cpu(f"{m}.routed_expert_up_proj.weight"), torch.float16)
+                    s0, s1 = config.shared_intermediate_range(shard)
+                    layer["sh_gate"] = to_dev(read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(s0, s1), slice(None))), torch.float16)
+                    layer["sh_up"] = to_dev(read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(s0, s1), slice(None))), torch.float16)
+                    layer["sh_down"] = to_dev(read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(s0, s1))), torch.float16)
+                    layer["mlp_post_norm"] = to_dev(read_cpu(f"{m}.combine_output_norm.weight"), torch.bfloat16)
+
+                    # EXL3 routed experts: channel-split on 128-wide Hadamard boundary
+                    i0, i1 = config.moe_intermediate_range(shard)
+                    li = i1 - i0
+                    t0, t1 = i0 // 16, i1 // 16
+                    lt = t1 - t0
+                    ne = config.num_experts
+                    hi = config.routed_hidden
+                    ht = hi // 16
+                    sample_tr = read_cpu(f"{m}.experts.0.gate_proj.trellis")
+                    K = int(sample_tr.shape[2]) // 16
+                    k16 = 16 * K
+
+                    g_tr = alloc_weight((ne, ht, lt, k16), torch.int16)
+                    g_suh = alloc_weight((ne, hi), torch.float16)
+                    g_svh = alloc_weight((ne, li), torch.float16)
+                    u_tr = alloc_weight((ne, ht, lt, k16), torch.int16)
+                    u_suh = alloc_weight((ne, hi), torch.float16)
+                    u_svh = alloc_weight((ne, li), torch.float16)
+                    d_tr = alloc_weight((ne, lt, ht, k16), torch.int16)
+                    d_suh = alloc_weight((ne, li), torch.float16)
+                    d_svh = alloc_weight((ne, hi), torch.float16)
+
+                    # Batch-copy per expert in CPU staging -> GPU for speed
+                    for e in range(ne):
+                        ep = f"{m}.experts.{e}"
+                        g_tr[e].copy_(read_cpu(f"{ep}.gate_proj.trellis", (slice(None), slice(t0, t1), slice(None))), non_blocking=True)
+                        g_suh[e].copy_(read_cpu(f"{ep}.gate_proj.suh"), non_blocking=True)
+                        g_svh[e].copy_(read_cpu(f"{ep}.gate_proj.svh", slice(i0, i1)), non_blocking=True)
+                        u_tr[e].copy_(read_cpu(f"{ep}.up_proj.trellis", (slice(None), slice(t0, t1), slice(None))), non_blocking=True)
+                        u_suh[e].copy_(read_cpu(f"{ep}.up_proj.suh"), non_blocking=True)
+                        u_svh[e].copy_(read_cpu(f"{ep}.up_proj.svh", slice(i0, i1)), non_blocking=True)
+                        d_tr[e].copy_(read_cpu(f"{ep}.down_proj.trellis", (slice(t0, t1), slice(None), slice(None))), non_blocking=True)
+                        d_suh[e].copy_(read_cpu(f"{ep}.down_proj.suh", slice(i0, i1)), non_blocking=True)
+                        d_svh[e].copy_(read_cpu(f"{ep}.down_proj.svh"), non_blocking=True)
+                    torch.cuda.synchronize(device)
+
+                    layer["experts"] = EXL3ExpertsWeight(
+                        K=K,
+                        num_experts=ne,
+                        in_features=hi,
+                        local_inter=li,
+                        out_features=hi,
+                        g_trellis=g_tr,
+                        g_suh=g_suh,
+                        g_svh=g_svh,
+                        u_trellis=u_tr,
+                        u_suh=u_suh,
+                        u_svh=u_svh,
+                        d_trellis=d_tr,
+                        d_suh=d_suh,
+                        d_svh=d_svh,
+                        ptrs_g_trellis=ptr_table(g_tr),
+                        ptrs_g_suh=ptr_table(g_suh),
+                        ptrs_g_svh=ptr_table(g_svh),
+                        ptrs_u_trellis=ptr_table(u_tr),
+                        ptrs_u_suh=ptr_table(u_suh),
+                        ptrs_u_svh=ptr_table(u_svh),
+                        ptrs_d_trellis=ptr_table(d_tr),
+                        ptrs_d_suh=ptr_table(d_suh),
+                        ptrs_d_svh=ptr_table(d_svh),
+                    )
+
+                if i in config.engram_layers:
+                    ek = f"{p}.engram_layer"
+                    eh0, eh1 = config.engram_head_range(shard)
+                    elh = eh1 - eh0
+                    hvs = config.engram_head_vocab_sizes[i]
+                    offsets = config.engram_head_offsets(i)
+                    row_start = offsets[eh0]
+                    row_end = offsets[eh1 - 1] + hvs[eh1 - 1]
+                    local_rows = row_end - row_start
+                    local_offsets = [offsets[h] - row_start for h in range(eh0, eh1)]
+                    local_primes = [hvs[h] for h in range(eh0, eh1)]
+
+                    lookup_cpu = read_cpu(f"{ek}.lookup_table").long()
+                    mults_cpu = config.engram_multipliers(i, lookup_cpu)
+
+                    # Load FP8 Engram table slice directly from engram_L{i}.safetensors
+                    engram_file = root / f"engram_L{i}.safetensors"
+                    engram_key = f"{ek}.multi_head_embedding.embedding.fp8_rows"
+                    in_host = i in host_engram_layers
+                    host_region = None
+                    with safe_open(str(engram_file), framework="pt", device="cpu") as ef:
+                        ef_slice = ef.get_slice(engram_key)
+                        row_bytes = config.engram_head_dim + 2
+                        if in_host:
+                            if core_storage is not None:
+                                host_region = core_storage.host_allocate(
+                                    f"engram_L{i}_r{shard.rank}", (local_rows, row_bytes), torch.uint8
+                                )
+                                dst_cpu = host_region.host_view
+                                table_mem = host_region.device_view
+                                mapped_host_bytes += host_region.extent
+                            else:
+                                dst_cpu = torch.empty((local_rows, row_bytes), dtype=torch.uint8, pin_memory=True)
+                                table_mem = dst_cpu
+                            step = max(1, (256 << 20) // row_bytes)
+                            for r in range(0, local_rows, step):
+                                e = min(local_rows, r + step)
+                                dst_cpu[r:e].copy_(ef_slice[row_start + r : row_start + e])
+                        else:
+                            table_mem = alloc_weight((local_rows, row_bytes), torch.uint8)
+                            step = max(1, (256 << 20) // row_bytes)
+                            for r in range(0, local_rows, step):
+                                e = min(local_rows, r + step)
+                                table_mem[r:e].copy_(ef_slice[row_start + r : row_start + e])
+                            torch.cuda.synchronize(device)
+
+                    head_norm = to_dev(
+                        torch.stack([read_cpu(f"{ek}.lookup_per_head_norms.{h}.weight") for h in range(eh0, eh1)], dim=0),
+                        torch.bfloat16,
+                    )
+                    key_w = to_dev(
+                        torch.stack([read_cpu(f"{ek}.key_projs.{h}.weight") for h in range(config.hc_mult)], dim=0),
+                        torch.bfloat16,
+                    )
+                    key_b = to_dev(
+                        torch.stack([read_cpu(f"{ek}.key_projs.{h}.bias") for h in range(config.hc_mult)], dim=0),
+                        torch.bfloat16,
+                    )
+                    norm_key = to_dev(
+                        torch.stack([read_cpu(f"{ek}.norm_key.{h}.weight") for h in range(config.hc_mult)], dim=0),
+                        torch.bfloat16,
+                    )
+                    norm_query = to_dev(
+                        torch.stack([read_cpu(f"{ek}.norm_query.{h}.weight") for h in range(config.hc_mult)], dim=0),
+                        torch.bfloat16,
+                    )
+                    hc_scale = to_dev(
+                        torch.stack([read_cpu(f"{ek}.unified_per_hc_scales.{h}") for h in range(config.hc_mult)], dim=0),
+                        torch.bfloat16,
+                    )
+                    engrams[i] = EngramLayerWeight(
+                        layer_idx=i,
+                        in_host_ram=in_host,
+                        table_mem=table_mem,
+                        host_region=host_region,
+                        lookup_table=to_dev(lookup_cpu, torch.int64),
+                        multipliers=to_dev(mults_cpu, torch.int64),
+                        local_primes=to_dev(torch.tensor(local_primes, dtype=torch.int64), torch.int64),
+                        local_offsets=to_dev(torch.tensor(local_offsets, dtype=torch.int64), torch.int64),
+                        local_head_start=eh0,
+                        local_head_count=elh,
+                        head_norm=head_norm,
+                        value_w=to_dev(read_cpu(f"{ek}.value_proj.weight"), torch.bfloat16),
+                        value_b=to_dev(read_cpu(f"{ek}.value_proj.bias"), torch.bfloat16),
+                        pre_gamma=to_dev(read_cpu(f"{ek}.unified_pre_gamma"), torch.bfloat16),
+                        key_w=key_w,
+                        key_b=key_b,
+                        norm_key=norm_key,
+                        norm_query=norm_query,
+                        hc_scale=hc_scale,
+                    )
+
+                layers_list.append(layer)
+                if progress is not None:
+                    progress.update(advance=1)
+        finally:
+            handles.clear()
+
+        after = allocated_tensor_bytes(device)
+        return cls(
+            config=config,
+            shard=shard,
+            embedding=embedding,
+            hc_head_fn=hc_head_fn,
+            hc_head_base=hc_head_base,
+            hc_head_scale=hc_head_scale,
+            norm=norm,
+            head=head,
+            layers=tuple(layers_list),
+            engrams=engrams,
+            allocated_bytes=after - before,
+            mapped_host_bytes=mapped_host_bytes,
+        )
