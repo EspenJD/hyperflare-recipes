@@ -227,7 +227,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
 
         if group is not None:
             collective = create_all_reduce_runtime(
-                group, device, max_tokens=tokens, hidden_size=model_cfg.hidden, ipc=ipc
+                group, device, max_tokens=max(256, decode_tokens), hidden_size=model_cfg.hidden, ipc=ipc
             )
             prefill_collective = create_dma_all_reduce_runtime(
                 group,

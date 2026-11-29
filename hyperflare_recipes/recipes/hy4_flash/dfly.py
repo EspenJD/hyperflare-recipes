@@ -18,10 +18,11 @@ from .decoder import FP32VocabularyHead
 from .triton_ops import (
     dfly_corr_act_fp16,
     dfly_paged_mla_flash_attn,
-    gate_mul_fp16,
+    gate_mul_ht_fp16,
+    q_split_rope_transpose_fp16,
+    qkvg_post_proj_fp16,
     rms_norm_fp16,
     rms_norm_fp32,
-    rope_interleaved_fp16,
     silu_mul_packed_fp16,
 )
 
@@ -41,6 +42,7 @@ class PreparedDFlyBlock:
         inv_freq: torch.Tensor,
         *,
         runtime=None,
+        shared_reduce=None,
         coordinator=None,
         session=None,
         name: str,
@@ -77,19 +79,18 @@ class PreparedDFlyBlock:
 
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
-            dev = self.qkvg_proj.device
-            s1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
-            d1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
-            self.attn_reduce = PreparedAllReduce(
-                s1, d1, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.attn_reduce"
-            )
-            self.attn_reduce.functional(session=session)
-            s2 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
-            d2 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
-            self.mlp_reduce = PreparedAllReduce(
-                s2, d2, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce"
-            )
-            self.mlp_reduce.functional(session=session)
+            if shared_reduce is not None:
+                self.attn_reduce = shared_reduce
+                self.mlp_reduce = shared_reduce
+            else:
+                dev = self.qkvg_proj.device
+                s1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
+                d1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
+                r = PreparedAllReduce(
+                    s1, d1, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+                )
+                r.functional(session=session)
+                self.attn_reduce = self.mlp_reduce = r
         else:
             self.attn_reduce = self.mlp_reduce = None
 
@@ -113,14 +114,13 @@ class PreparedDFlyBlock:
         o3 = o2 + self.rope
         o4 = o3 + self.gate_dim
 
-        q_resid = rms_norm_fp16(qkvg[:, :o1], self.q_a_layernorm, self.eps)
+        q_resid, b_ckv, b_kpe, _ = qkvg_post_proj_fp16(
+            qkvg, self.q_a_layernorm, self.kv_a_layernorm, rpos, self.inv_freq,
+            self.eps, o1, o2, o3,
+        )
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
-        q_nope = q[:, :, : self.nope]
-        q_pe = rope_interleaved_fp16(q[:, :, self.nope :], rpos, self.inv_freq)
-        q_lat = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1)
-
-        b_ckv = rms_norm_fp16(qkvg[:, o1:o2], self.kv_a_layernorm, self.eps)
-        b_kpe = rope_interleaved_fp16(qkvg[:, o2:o3], rpos, self.inv_freq)
+        q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, rpos, self.inv_freq, self.nope)
+        q_lat = torch.bmm(q_nope_ht, self.w_uk).transpose(0, 1)
         gate = qkvg[:, o3:o4]
 
         ckv_pages, kpe_pages, _, _ = self.pool.indexed_planes(self.target_layer_idx)
@@ -128,8 +128,8 @@ class PreparedDFlyBlock:
             q_lat, q_pe, b_ckv, b_kpe, ckv_pages, kpe_pages, self.sinks,
             page_tables, snap, starts, active, self.sm_scale, width,
         )
-        o_unfolded = torch.bmm(o_lat.transpose(0, 1).contiguous(), self.w_uv).transpose(0, 1).reshape(t_len, self.local_heads * self.vd)
-        o_gated = gate_mul_fp16(o_unfolded, gate)
+        o_unfolded_ht = torch.bmm(o_lat.transpose(0, 1), self.w_uv)
+        o_gated = gate_mul_ht_fp16(o_unfolded_ht, gate)
         partial_a = F.linear(o_gated, self.o_proj)
         reduced_a = self.attn_reduce(partial_a.to(torch.bfloat16)) if self.sharded else partial_a
         h = h + rms_norm_fp32(reduced_a, self.post_proj_norm, self.eps)
@@ -169,6 +169,14 @@ class PreparedDFly2:
         dev = weights.embedding.device
 
         self.inv_freq = persistent_copy(_rope_inv_freq(self.config.rope_theta_indexed, self.config.qk_rope_head_dim, dev))
+        shared_dfly_reduce = None
+        if runtime is not None and runtime.world_size > 1:
+            s_buf = torch.zeros((batch * width, self.config.hidden), dtype=torch.bfloat16, device=dev)
+            d_buf = torch.zeros((batch * width, self.config.hidden), dtype=torch.bfloat16, device=dev)
+            shared_dfly_reduce = PreparedAllReduce(
+                s_buf, d_buf, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+            )
+            shared_dfly_reduce.functional(session=session)
         self.blocks = tuple(
             PreparedDFlyBlock(
                 layer,
@@ -177,6 +185,7 @@ class PreparedDFly2:
                 pool,
                 self.inv_freq,
                 runtime=runtime,
+                shared_reduce=shared_dfly_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.b{layer['draft_idx']}",

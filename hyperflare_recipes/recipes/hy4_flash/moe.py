@@ -11,11 +11,11 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_zeros
 
 from .config import ModelConfig
-from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16
+from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16
 from .weights import EXL3ExpertsWeight
 
 _EXL3_EXT_PATH = "/work/exl3_ext_venv"
-_MOE_TILE = 32  # Decode/small-batch threshold for exl3_moe_coop (32 * 12 = 384 <= 512 MAX_SLOTS)
+_MOE_TILE = 48  # Decode/spec threshold for exl3_moe_coop (48 * 16 = 768 <= 1024 MAX_SLOTS)
 
 
 def _ext():
@@ -101,6 +101,7 @@ class PreparedDenseMLP:
         tokens: int,
         *,
         runtime=None,
+        shared_reduce=None,
         coordinator=None,
         session=None,
         name: str,
@@ -111,24 +112,27 @@ class PreparedDenseMLP:
         self.eps = config.rms_norm_eps
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
-            device = self.mlp_gu.device
-            src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
-            dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
-            self.reduce = PreparedAllReduce(
-                src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
-            )
-            self.reduce.functional(session=session)
+            if shared_reduce is not None:
+                self.reduce = shared_reduce
+            else:
+                device = self.mlp_gu.device
+                src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
+                dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
+                self.reduce = PreparedAllReduce(
+                    src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+                )
+                self.reduce.functional(session=session)
         else:
             self.reduce = None
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, apply_post_norm: bool = True) -> torch.Tensor:
         act = silu_mul_packed_fp16(F.linear(x, self.mlp_gu))
         partial = F.linear(act, self.down)
         if self.sharded:
             combined = self.reduce(partial.to(torch.bfloat16))
         else:
             combined = partial
-        return rms_norm_fp32(combined, self.post_norm, self.eps)
+        return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined
 
 
 class PreparedEXL3MoE:
@@ -142,6 +146,7 @@ class PreparedEXL3MoE:
         coop_scratch: EXL3CoopScratch,
         *,
         runtime=None,
+        shared_reduce=None,
         coordinator=None,
         session=None,
         name: str,
@@ -163,13 +168,16 @@ class PreparedEXL3MoE:
 
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
-            device = self.router_w.device
-            src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
-            dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
-            self.reduce = PreparedAllReduce(
-                src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
-            )
-            self.reduce.functional(session=session)
+            if shared_reduce is not None:
+                self.reduce = shared_reduce
+            else:
+                device = self.router_w.device
+                src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
+                dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
+                self.reduce = PreparedAllReduce(
+                    src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+                )
+                self.reduce.functional(session=session)
         else:
             self.reduce = None
 
@@ -177,11 +185,12 @@ class PreparedEXL3MoE:
         ext = _ext()
         t_len = x.shape[0]
         ne = self.config.num_experts
-        if t_len <= 16:
+        if t_len <= 2:
             logits = torch.empty((t_len, ne), dtype=torch.float32, device=x.device)
             ext.routing_gemv_f32(x, self.router_w, logits)
         else:
-            logits = F.linear(x, self.router_w).float()
+            # SM120 Tensor Core FP16->FP32 accumulation: 1.4-2.3x faster than routing_gemv_f32, 0 flips
+            logits = torch.mm(x, self.router_w.t(), out_dtype=torch.float32)
         sel = torch.empty((t_len, self.topk), dtype=torch.int64, device=x.device)
         rw = torch.empty((t_len, self.topk), dtype=torch.float16, device=x.device)
         ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
@@ -211,8 +220,13 @@ class PreparedEXL3MoE:
         out_scratch = cs.pf_out_scratch[:a_total]
         kf = float(ex.K)
 
-        # Tiered row tiles (m16 for <=20, m32 for 21..48, m64 for 49..T) — empty tiers skip in ~1 us
-        tiers = ((1, 20, 16), (21, 48, 32), (49, t_len, 64)) if t_len >= 64 else ((1, t_len, 16),)
+        # Optimal SM120 grouped tiers: 2-tier (m32 + m64) for >=1024 cuts launches & boosts 4096 prefill +20%
+        if t_len >= 1024:
+            tiers = ((1, 32, 32), (33, t_len, 64))
+        elif t_len >= 64:
+            tiers = ((1, 20, 16), (21, 48, 32), (49, t_len, 64))
+        else:
+            tiers = ((1, t_len, 16),)
         for lo, hi, mt in tiers:
             if lo > t_len:
                 continue
@@ -254,16 +268,14 @@ class PreparedEXL3MoE:
         )
         return out_f32.to(torch.float16)
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, apply_post_norm: bool = True) -> torch.Tensor:
         ext = _ext()
         t_len = x.shape[0]
         sel, rw = self._route(x)
 
         proj = F.linear(x, self.sh_gu_lat)
-        s2 = 2 * self.sh_inter
-        s_act = silu_mul_packed_fp16(proj[:, :s2])
+        s_act, lat_in = silu_mul_packed_split_fp16(proj, self.sh_inter)
         sh_out = F.linear(s_act, self.sh_down)
-        lat_in = proj[:, s2:].contiguous()
 
         ex = self.experts
         cs = self.coop
@@ -311,9 +323,9 @@ class PreparedEXL3MoE:
                 chunks.append(cs.out[:n].to(torch.float16).clone())
             routed_lat = torch.cat(chunks, dim=0)
 
-        partial = F.linear(routed_lat, self.latent_out) + sh_out
+        partial = torch.addmm(sh_out, routed_lat, self.latent_out.t())
         if self.sharded:
             combined = self.reduce(partial.to(torch.bfloat16))
         else:
             combined = partial
-        return rms_norm_fp32(combined, self.post_norm, self.eps)
+        return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined

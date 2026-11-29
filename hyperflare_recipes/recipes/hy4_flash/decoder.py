@@ -13,7 +13,7 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.resume import PreparedResumeState
 
 from .attention import PreparedAttention
-from .config import ModelConfig
+from .config import ModelConfig, PAGE_TOKENS
 from .engram import PreparedEngram, build_ngram_windows, commit_engram_history
 from .moe import (
     EXL3CoopScratch,
@@ -23,9 +23,60 @@ from .moe import (
 from .triton_ops import (
     hyper_head_collapse_norm,
     ihc_apply_add,
+    ihc_norm_apply_add_fp32,
     ihc_pre_norm,
 )
 from .weights import ModelWeights
+
+
+@dataclass(frozen=True)
+class StepMeta:
+    """Hoisted per-step attention indexing computed once per forward pass (saves ~450 tiny ops/step)."""
+    pos: torch.Tensor
+    live: torch.Tensor
+    live_i8: torch.Tensor
+    safe_pos: torch.Tensor
+    safe_row: torch.Tensor
+    pf_write_live: torch.Tensor | None
+    valid_page: torch.Tensor
+    safe_page: torch.Tensor
+    g_in_page: torch.Tensor
+    member_flat: torch.Tensor
+    g_start_pos: torch.Tensor
+    own_g: torch.Tensor
+
+    @classmethod
+    def build(cls, metadata, config: ModelConfig, mode: str) -> "StepMeta":
+        pos = metadata.positions.to(torch.int64)
+        live = pos >= 0
+        live_i8 = live.to(torch.int8)
+        safe_pos = torch.where(live, pos, 0)
+        req_state = metadata.state_rows.to(torch.int64).index_select(0, metadata.requests.to(torch.int64))
+        safe_row = torch.where(live, req_state, 0)
+        pf_write_live = None
+        if mode == "prefill":
+            end_pos = metadata.starts[0].to(torch.int64) + metadata.lengths[0].to(torch.int64)
+            pf_write_live = live & (pos >= (end_pos - config.sliding_window))
+
+        r = config.index_ratio
+        tok_bt = metadata.token_page_table
+        max_pages = tok_bt.shape[1]
+        p_idx = (safe_pos // PAGE_TOKENS).clamp(0, max_pages - 1)
+        phys_page = tok_bt.gather(1, p_idx.view(-1, 1)).squeeze(1).to(torch.int64)
+        valid_page = live & (phys_page >= 0)
+        safe_page = torch.where(valid_page, phys_page, 0)
+        off_in_page = torch.where(valid_page, safe_pos % PAGE_TOKENS, 0)
+        g_in_page = off_in_page // r
+        ar4 = torch.arange(r, device=pos.device, dtype=torch.int64).view(1, r)
+        member_flat = (safe_page.view(-1, 1) * PAGE_TOKENS + (g_in_page * r).view(-1, 1) + ar4).reshape(-1)
+        own_g = safe_pos // r
+        g_start_pos = own_g * r
+        return cls(
+            pos=pos, live=live, live_i8=live_i8, safe_pos=safe_pos, safe_row=safe_row,
+            pf_write_live=pf_write_live,
+            valid_page=valid_page, safe_page=safe_page, g_in_page=g_in_page,
+            member_flat=member_flat, g_start_pos=g_start_pos, own_g=own_g,
+        )
 
 
 @dataclass(frozen=True)
@@ -97,6 +148,8 @@ class PreparedLayer:
         capture_snap: bool = False,
         runtime=None,
         engram_gather_runtime=None,
+        shared_reduce=None,
+        shared_engram_gather=None,
         coordinator=None,
         session=None,
         name: str,
@@ -123,6 +176,7 @@ class PreparedLayer:
                 c,
                 tokens,
                 gather_runtime=engram_gather_runtime,
+                shared_gather=shared_engram_gather,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.engram",
@@ -137,6 +191,7 @@ class PreparedLayer:
             verify_width=verify_width,
             capture_snap=capture_snap,
             runtime=runtime,
+            shared_reduce=shared_reduce,
             coordinator=coordinator,
             session=session,
             name=f"{name}.attn",
@@ -148,6 +203,7 @@ class PreparedLayer:
                 c,
                 tokens,
                 runtime=runtime,
+                shared_reduce=shared_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp",
@@ -159,30 +215,31 @@ class PreparedLayer:
                 tokens,
                 coop_scratch,
                 runtime=runtime,
+                shared_reduce=shared_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp",
             )
 
-    def __call__(self, streams: torch.Tensor, metadata, ngram_ids: torch.Tensor) -> torch.Tensor:
+    def __call__(self, streams: torch.Tensor, metadata, ngram_ids: torch.Tensor, step_meta: StepMeta | None = None) -> torch.Tensor:
         if self.engram is not None:
             streams = self.engram(streams, ngram_ids)
 
-        # Fused iHC pre-mix + RMSNorm -> Attention -> Fused iHC apply
+        # Fused iHC pre-mix + RMSNorm -> Attention -> Fused post_proj_norm + iHC apply
         post_a, x_a = ihc_pre_norm(
             streams, self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale,
             self.input_layernorm, self.rms_eps, self.hc_eps, self.hc_mag,
         )
-        y_a = self.self_attn(x_a, metadata)
-        streams = ihc_apply_add(streams, y_a, post_a)
+        raw_a = self.self_attn(x_a, metadata, step_meta, apply_post_norm=False)
+        streams = ihc_norm_apply_add_fp32(raw_a, self.self_attn.post_proj_norm, streams, post_a, self.rms_eps)
 
-        # Fused iHC pre-mix + RMSNorm -> MLP -> Fused iHC apply
+        # Fused iHC pre-mix + RMSNorm -> MLP -> Fused post_norm + iHC apply
         post_m, x_m = ihc_pre_norm(
             streams, self.hc_mlp_fn, self.hc_mlp_base, self.hc_mlp_scale,
             self.post_attention_layernorm, self.rms_eps, self.hc_eps, self.hc_mag,
         )
-        y_m = self.mlp(x_m)
-        streams = ihc_apply_add(streams, y_m, post_m)
+        raw_m = self.mlp(x_m, apply_post_norm=False)
+        streams = ihc_norm_apply_add_fp32(raw_m, self.mlp.post_norm, streams, post_m, self.rms_eps)
         return streams
 
 
@@ -227,6 +284,27 @@ class PreparedDecoder:
             num_rows=metadata.live_counts[:1],
         ).functional(session=session, dynamic_inputs=True)
 
+        dev = weights.embedding.device
+        shared_reduce = None
+        if runtime is not None and runtime.world_size > 1:
+            r_src = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
+            r_dst = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
+            shared_reduce = PreparedAllReduce(
+                r_src, r_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+            )
+            shared_reduce.functional(session=session)
+        shared_engram_gather = None
+        if engram_gather_runtime is not None and engram_gather_runtime.world_size > 1 and weights.engrams:
+            first_eng = next(iter(weights.engrams.values()))
+            l_cols = first_eng.local_head_count * self.config.engram_head_dim
+            f_cols = self.config.engram_num_heads * self.config.engram_head_dim
+            e_src = torch.zeros((tokens, l_cols), dtype=torch.bfloat16, device=dev)
+            e_dst = torch.zeros((tokens, f_cols), dtype=torch.bfloat16, device=dev)
+            shared_engram_gather = PreparedAllGather(
+                e_src, e_dst, runtime=engram_gather_runtime, coordinator=coordinator, session=session, name=f"{name}.engram_gather"
+            )
+            shared_engram_gather.functional(session=session)
+
         self.layers = tuple(
             PreparedLayer(
                 layer,
@@ -239,6 +317,8 @@ class PreparedDecoder:
                 capture_snap=(layer["index"] in snap_set),
                 runtime=runtime,
                 engram_gather_runtime=engram_gather_runtime,
+                shared_reduce=shared_reduce,
+                shared_engram_gather=shared_engram_gather,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.layer{layer['index']}",
@@ -274,8 +354,9 @@ class PreparedDecoder:
         emb = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         streams = emb.float().unsqueeze(1).expand(-1, c.hc_mult, -1).contiguous()
 
+        step_meta = StepMeta.build(metadata, c, self.mode)
         for layer in self.layers:
-            streams = layer(streams, metadata, ngram_ids)
+            streams = layer(streams, metadata, ngram_ids, step_meta)
 
         if self.mode != "verify":
             commit_engram_history(

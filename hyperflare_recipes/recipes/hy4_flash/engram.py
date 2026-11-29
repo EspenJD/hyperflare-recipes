@@ -10,7 +10,7 @@ from hyperflare_recipes.components.collectives import PreparedAllGather
 from ignition.preparation.persistent import persistent_copy
 
 from .config import ENGRAM_MASKED_IDS, ModelConfig
-from .triton_ops import engram_gate_add_fp32, engram_unpack_rms_norm_bf16
+from .triton_ops import engram_gate_add_fp32, engram_hash_unpack_norm_bf16
 from .weights import EngramLayerWeight
 
 
@@ -113,6 +113,7 @@ class PreparedEngram:
         tokens: int,
         *,
         gather_runtime=None,
+        shared_gather=None,
         coordinator=None,
         session=None,
         name: str,
@@ -133,21 +134,17 @@ class PreparedEngram:
         self.masked_ids = persistent_copy(torch.tensor(ENGRAM_MASKED_IDS, dtype=torch.int64, device=device))
 
         if self.sharded:
-            local_cols = self.local_heads * self.head_dim
-            full_cols = self.num_heads * self.head_dim
-            self._local_buf = torch.zeros((tokens, local_cols), dtype=torch.bfloat16, device=device)
-            self._full_buf = torch.zeros((tokens, full_cols), dtype=torch.bfloat16, device=device)
-            self.gather = PreparedAllGather(
-                self._local_buf,
-                self._full_buf,
-                runtime=gather_runtime,
-                coordinator=coordinator,
-                session=session,
-                name=f"{name}.gather",
-            )
-            self.gather.functional(session=session)
-            self._local_buf = None
-            self._full_buf = None
+            if shared_gather is not None:
+                self.gather = shared_gather
+            else:
+                local_cols = self.local_heads * self.head_dim
+                full_cols = self.num_heads * self.head_dim
+                lbuf = torch.zeros((tokens, local_cols), dtype=torch.bfloat16, device=device)
+                fbuf = torch.zeros((tokens, full_cols), dtype=torch.bfloat16, device=device)
+                self.gather = PreparedAllGather(
+                    lbuf, fbuf, runtime=gather_runtime, coordinator=coordinator, session=session, name=f"{name}.gather"
+                )
+                self.gather.functional(session=session)
         else:
             self.gather = None
 
@@ -177,11 +174,19 @@ class PreparedEngram:
     def __call__(self, streams: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
         """streams: (T, 4, 3072) FP32, ngram_ids: (T, 3) int64 -> streams + delta (FP32)."""
         t_len = streams.shape[0]
-        rows = self._hash_local_rows(ngram_ids)  # (T, local_heads)
-        flat = rows.reshape(-1)
-        # Gather packed FP8 E4M3 + BF16 scale (98 bytes/row) from VRAM or UVA pinned host RAM
-        packed = self.w.table_mem.index_select(0, flat)  # (T * local_heads, 98) uint8
-        e_norm = engram_unpack_rms_norm_bf16(packed, self.w.head_norm, t_len, self.local_heads)
+        # Single-kernel hash + direct VRAM/UVA table gather + FP8 unpack + per-head RMSNorm
+        e_norm = engram_hash_unpack_norm_bf16(
+            ngram_ids,
+            self.w.lookup_table,
+            self.w.multipliers,
+            self.w.local_primes,
+            self.w.local_offsets,
+            self.w.table_mem,
+            self.w.head_norm,
+            local_start=self.local_start,
+            heads_per_ngram=self.heads_per_ngram,
+            pad_id=self.pad_id,
+        )
 
         if self.sharded:
             e = self.gather(e_norm)  # (T, 1536) BF16

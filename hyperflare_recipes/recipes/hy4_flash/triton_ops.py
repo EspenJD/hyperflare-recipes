@@ -890,12 +890,14 @@ def sliding_mla_flash_attn(
     sm_scale: float,
     *,
     has_chunk_keys: bool,
+    live_i8: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy FlashMLA over sliding window [max(0, pos-(W-1)), pos] with sinks."""
     T, H, D_C = q_lat.shape
     D_R = q_pe.shape[-1]
     W = win_ckv.shape[1]
-    live_i8 = live.to(torch.int8)
+    if live_i8 is None:
+        live_i8 = live.to(torch.int8)
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
@@ -1296,11 +1298,14 @@ def paged_dsa_mla_flash_attn(
     cand_pos: torch.Tensor,
     live: torch.Tensor,
     sm_scale: float,
+    *,
+    live_i8: torch.Tensor | None = None,
 ) -> torch.Tensor:
     T, H, D_C = q_lat.shape
     D_R = q_pe.shape[-1]
     N_CAND = cand_pos.shape[1]
-    live_i8 = live.to(torch.int8)
+    if live_i8 is None:
+        live_i8 = live.to(torch.int8)
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
@@ -1496,3 +1501,337 @@ def dfly_paged_mla_flash_attn(
             H=H, D_C=D_C, SPLIT_K=SPLIT_K, num_warps=4,
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# 7. High-ROI Fusions (v0.4.1 Speed Sprint):
+#    - ihc_norm_apply_add_fp32 (84x/step: rms_norm_fp32 + ihc_apply_add)
+#    - qkvg_post_proj_fp16 (42x/step: q_a_norm + kv_a_norm + k_pe rope + ix_tk_norm)
+#    - q_split_rope_transpose_fp16 (42x/step: q_nope -> (H,T,128) + q_pe interleaved rope)
+#    - gate_mul_ht_fp16 (42x/step: (H,T,128) * sigmoid(gate) -> (T, H*128))
+#    - silu_mul_packed_split_fp16 (41x/step: SwiGLU + contiguous lat_in split)
+#    - engram_hash_unpack_norm_bf16 (4x/step: hash + table gather + FP8 unpack + RMSNorm)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _ihc_norm_apply_add_kernel(
+    x_ptr, w_ptr, s_ptr, post_ptr, out_ptr,
+    sx, eps,
+    D: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    xv = tl.load(x_ptr + r * sx + offs, mask=m, other=0.0).to(tl.float32)
+    wv = tl.load(w_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    ms = tl.sum(xv * xv, axis=0) / D
+    yv = xv * libdevice.rsqrt(ms + eps) * wv
+    for h in tl.static_range(H):
+        p = tl.load(post_ptr + r * H + h)
+        sv = tl.load(s_ptr + (r * H + h) * D + offs, mask=m, other=0.0)
+        tl.store(out_ptr + (r * H + h) * D + offs, sv + p * yv, mask=m)
+
+
+def ihc_norm_apply_add_fp32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    streams: torch.Tensor,
+    post: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Fused post-sublayer FP32 RMSNorm + 4-stream iHC residual add (84x/step)."""
+    R, H, D = streams.shape
+    out = torch.empty_like(streams)
+    BLOCK = triton.next_power_of_2(D)
+    with torch.cuda.device(streams.device):
+        _ihc_norm_apply_add_kernel[(R,)](
+            x, weight, streams, post, out,
+            x.stride(0), eps,
+            D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
+        )
+    return out
+
+
+@triton.jit
+def _qkvg_post_proj_kernel(
+    qkvg_ptr, qnw_ptr, kvnw_ptr, tknw_ptr, pos_ptr, inv_ptr,
+    qres_ptr, ckv_ptr, kpe_ptr, tk_ptr,
+    sq, eps,
+    O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr, O4: tl.constexpr, O5: tl.constexpr,
+    HAS_TK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    offs = tl.arange(0, BLOCK)
+    if part == 0:
+        # q_a_norm: [0..O1)
+        m = offs < O1
+        xv = tl.load(qkvg_ptr + r * sq + offs, mask=m, other=0.0).to(tl.float32)
+        wv = tl.load(qnw_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        ms = tl.sum(xv * xv, axis=0) / O1
+        yv = (xv * libdevice.rsqrt(ms + eps) * wv).to(tl.float16)
+        tl.store(qres_ptr + r * O1 + offs, yv, mask=m)
+    elif part == 1:
+        # kv_a_norm: [O1..O2)
+        D_KV: tl.constexpr = O2 - O1
+        m = offs < D_KV
+        xv = tl.load(qkvg_ptr + r * sq + O1 + offs, mask=m, other=0.0).to(tl.float32)
+        wv = tl.load(kvnw_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        ms = tl.sum(xv * xv, axis=0) / D_KV
+        yv = (xv * libdevice.rsqrt(ms + eps) * wv).to(tl.float16)
+        tl.store(ckv_ptr + r * D_KV + offs, yv, mask=m)
+    elif part == 2:
+        # k_pe interleaved RoPE: [O2..O3)
+        HALF: tl.constexpr = (O3 - O2) // 2
+        m = offs < HALF
+        p = tl.load(pos_ptr + r).to(tl.float32)
+        inv = tl.load(inv_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        ang = p * inv
+        c = libdevice.cos(ang).to(tl.bfloat16).to(tl.float32)
+        s = libdevice.sin(ang).to(tl.bfloat16).to(tl.float32)
+        base = qkvg_ptr + r * sq + O2
+        x0 = tl.load(base + 2 * offs, mask=m, other=0.0).to(tl.float32)
+        x1 = tl.load(base + 2 * offs + 1, mask=m, other=0.0).to(tl.float32)
+        out_base = kpe_ptr + r * (2 * HALF)
+        tl.store(out_base + 2 * offs, (x0 * c - x1 * s).to(tl.float16), mask=m)
+        tl.store(out_base + 2 * offs + 1, (x1 * c + x0 * s).to(tl.float16), mask=m)
+    else:
+        if HAS_TK:
+            D_TK: tl.constexpr = O5 - O4
+            m = offs < D_TK
+            xv = tl.load(qkvg_ptr + r * sq + O4 + offs, mask=m, other=0.0).to(tl.float32)
+            wv = tl.load(tknw_ptr + offs, mask=m, other=0.0).to(tl.float32)
+            ms = tl.sum(xv * xv, axis=0) / D_TK
+            yv = (xv * libdevice.rsqrt(ms + eps) * wv).to(tl.float16)
+            tl.store(tk_ptr + r * D_TK + offs, yv, mask=m)
+
+
+def qkvg_post_proj_fp16(
+    qkvg: torch.Tensor,
+    q_a_norm: torch.Tensor,
+    kv_a_norm: torch.Tensor,
+    pos: torch.Tensor,
+    inv_freq: torch.Tensor,
+    eps: float,
+    o1: int,
+    o2: int,
+    o3: int,
+    o4: int = 0,
+    o5: int = 0,
+    ix_tk_norm: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fused q_a_norm + kv_a_norm + k_pe interleaved RoPE (+ optional ix_tk_norm) in 1 launch."""
+    T = qkvg.shape[0]
+    dev = qkvg.device
+    q_resid = torch.empty((T, o1), dtype=torch.float16, device=dev)
+    ckv = torch.empty((T, o2 - o1), dtype=torch.float16, device=dev)
+    k_pe = torch.empty((T, o3 - o2), dtype=torch.float16, device=dev)
+    has_tk = ix_tk_norm is not None
+    tk = torch.empty((T, o5 - o4), dtype=torch.float16, device=dev) if has_tk else k_pe
+    tknw = ix_tk_norm if has_tk else kv_a_norm
+    BLOCK = triton.next_power_of_2(o1)
+    with torch.cuda.device(dev):
+        _qkvg_post_proj_kernel[(T, 4 if has_tk else 3)](
+            qkvg, q_a_norm, kv_a_norm, tknw, pos, inv_freq,
+            q_resid, ckv, k_pe, tk,
+            qkvg.stride(0), eps,
+            O1=o1, O2=o2, O3=o3, O4=o4, O5=o5,
+            HAS_TK=has_tk, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return q_resid, ckv, k_pe, (tk if has_tk else None)
+
+
+@triton.jit
+def _q_split_rope_transpose_kernel(
+    q_ptr, pos_ptr, inv_ptr, nope_ht_ptr, pe_ptr,
+    T, H: tl.constexpr, NOPE: tl.constexpr, NOPE_B: tl.constexpr,
+    ROPE: tl.constexpr, HALF_B: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    QDIM: tl.constexpr = NOPE + ROPE
+    base = q_ptr + (t * H + h) * QDIM
+
+    # 1. Copy q_nope -> (H, T, NOPE) contiguous directly for torch.bmm
+    d_offs = tl.arange(0, NOPE_B)
+    dm = d_offs < NOPE
+    nv = tl.load(base + d_offs, mask=dm, other=0.0)
+    tl.store(nope_ht_ptr + (h * T + t) * NOPE + d_offs, nv, mask=dm)
+
+    # 2. Interleaved RoPE on q_pe -> (T, H, ROPE)
+    HALF: tl.constexpr = ROPE // 2
+    r_offs = tl.arange(0, HALF_B)
+    rm = r_offs < HALF
+    p = tl.load(pos_ptr + t).to(tl.float32)
+    inv = tl.load(inv_ptr + r_offs, mask=rm, other=0.0).to(tl.float32)
+    ang = p * inv
+    c = libdevice.cos(ang).to(tl.bfloat16).to(tl.float32)
+    s = libdevice.sin(ang).to(tl.bfloat16).to(tl.float32)
+    x0 = tl.load(base + NOPE + 2 * r_offs, mask=rm, other=0.0).to(tl.float32)
+    x1 = tl.load(base + NOPE + 2 * r_offs + 1, mask=rm, other=0.0).to(tl.float32)
+    out_pe = pe_ptr + (t * H + h) * ROPE
+    tl.store(out_pe + 2 * r_offs, (x0 * c - x1 * s).to(tl.float16), mask=rm)
+    tl.store(out_pe + 2 * r_offs + 1, (x1 * c + x0 * s).to(tl.float16), mask=rm)
+
+
+def q_split_rope_transpose_fp16(
+    q: torch.Tensor,
+    pos: torch.Tensor,
+    inv_freq: torch.Tensor,
+    nope: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused split + (H,T,nope) transpose + q_pe interleaved RoPE in 1 launch (42x/step)."""
+    T, H, qdim = q.shape
+    rope = qdim - nope
+    dev = q.device
+    q_nope_ht = torch.empty((H, T, nope), dtype=torch.float16, device=dev)
+    q_pe = torch.empty((T, H, rope), dtype=torch.float16, device=dev)
+    with torch.cuda.device(dev):
+        _q_split_rope_transpose_kernel[(T, H)](
+            q, pos, inv_freq, q_nope_ht, q_pe,
+            T, H=H, NOPE=nope, NOPE_B=triton.next_power_of_2(nope),
+            ROPE=rope, HALF_B=triton.next_power_of_2(rope // 2),
+            num_warps=4, **_MATH,
+        )
+    return q_nope_ht, q_pe
+
+
+@triton.jit
+def _gate_mul_ht_kernel(
+    o_ht_ptr, g_ptr, out_ptr,
+    T, sg, H: tl.constexpr, VD: tl.constexpr, VD_B: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, VD_B)
+    m = d < VD
+    ov = tl.load(o_ht_ptr + (h * T + t) * VD + d, mask=m, other=0.0).to(tl.float32)
+    gv = tl.load(g_ptr + t * sg + h * VD + d, mask=m, other=0.0).to(tl.float32)
+    sgv = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-gv))
+    tl.store(out_ptr + t * (H * VD) + h * VD + d, (ov * sgv).to(tl.float16), mask=m)
+
+
+def gate_mul_ht_fp16(o_ht: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Fused (H, T, VD) transpose + sigmoid(gate) multiply -> (T, H*VD) FP16 (42x/step)."""
+    H, T, VD = o_ht.shape
+    out = torch.empty((T, H * VD), dtype=torch.float16, device=o_ht.device)
+    with torch.cuda.device(o_ht.device):
+        _gate_mul_ht_kernel[(T, H)](
+            o_ht, gate, out, T, gate.stride(0), H=H, VD=VD, VD_B=triton.next_power_of_2(VD),
+            num_warps=2 if VD > 128 else 1, **_MATH,
+        )
+    return out
+
+
+@triton.jit
+def _silu_mul_packed_split_kernel(
+    proj_ptr, sact_ptr, lat_ptr,
+    sproj, I: tl.constexpr, LAT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    n_i: tl.constexpr = (I + BLOCK - 1) // BLOCK
+    if blk < n_i:
+        c = blk * BLOCK + tl.arange(0, BLOCK)
+        m = c < I
+        g = tl.load(proj_ptr + r * sproj + c, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(proj_ptr + r * sproj + I + c, mask=m, other=0.0)
+        sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+        tl.store(sact_ptr + r * I + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+    else:
+        c = (blk - n_i) * BLOCK + tl.arange(0, BLOCK)
+        m = c < LAT
+        lv = tl.load(proj_ptr + r * sproj + 2 * I + c, mask=m, other=0.0)
+        tl.store(lat_ptr + r * LAT + c, lv, mask=m)
+
+
+def silu_mul_packed_split_fp16(proj: torch.Tensor, sh_inter: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused SwiGLU on [0:2*sh_inter] + contiguous copy of [2*sh_inter:] in 1 launch (41x/step)."""
+    R, total = proj.shape
+    lat_dim = total - 2 * sh_inter
+    dev = proj.device
+    s_act = torch.empty((R, sh_inter), dtype=torch.float16, device=dev)
+    lat_in = torch.empty((R, lat_dim), dtype=torch.float16, device=dev)
+    BLOCK = 256 if R <= 48 else 512
+    grid_x = triton.cdiv(sh_inter, BLOCK) + triton.cdiv(lat_dim, BLOCK)
+    with torch.cuda.device(dev):
+        _silu_mul_packed_split_kernel[(R, grid_x)](
+            proj, s_act, lat_in, proj.stride(0),
+            I=sh_inter, LAT=lat_dim, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return s_act, lat_in
+
+
+@triton.jit
+def _engram_hash_unpack_norm_kernel(
+    ng_ptr, lt_ptr, mult_ptr, primes_ptr, offsets_ptr,
+    codes_ptr, scales_ptr, w_ptr, out_ptr,
+    sc_row, ss_row, sw_h,
+    VLEN: tl.constexpr, PAD_ID: tl.constexpr,
+    LOCAL_START: tl.constexpr, HEADS_PER_NG: tl.constexpr,
+    H_L: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr, eps,
+):
+    idx = tl.program_id(0).to(tl.int64)  # t * H_L + h
+    t = idx // H_L
+    h = idx % H_L
+    id0 = tl.load(ng_ptr + t * 3 + 0)
+    id1 = tl.load(ng_ptr + t * 3 + 1)
+    id2 = tl.load(ng_ptr + t * 3 + 2)
+    s0 = tl.where((id0 >= 0) & (id0 < VLEN), id0, PAD_ID)
+    s1 = tl.where((id1 >= 0) & (id1 < VLEN), id1, PAD_ID)
+    s2 = tl.where((id2 >= 0) & (id2 < VLEN), id2, PAD_ID)
+    c0 = tl.load(lt_ptr + s0) * tl.load(mult_ptr + 0)
+    c1 = tl.load(lt_ptr + s1) * tl.load(mult_ptr + 1)
+    c2 = tl.load(lt_ptr + s2) * tl.load(mult_ptr + 2)
+    h2 = c0 ^ c1
+    h3 = h2 ^ c2
+    gh = LOCAL_START + h
+    hv = tl.where(gh >= HEADS_PER_NG, h3, h2)
+    prime = tl.load(primes_ptr + h)
+    rem = hv % prime
+    rem = tl.where(rem < 0, rem + prime, rem)
+    row = rem + tl.load(offsets_ptr + h)
+
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    c = tl.load(codes_ptr + row * sc_row + offs, mask=m, other=0.0).to(tl.bfloat16)
+    sc = tl.load(scales_ptr + row * ss_row).to(tl.bfloat16)
+    x = (c.to(tl.float32) * sc.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    ms = tl.sum(x * x, axis=0) / D
+    inv = libdevice.rsqrt(ms + eps)
+    w = tl.load(w_ptr + h * sw_h + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + idx * D + offs, (x * inv * w).to(tl.bfloat16), mask=m)
+
+
+def engram_hash_unpack_norm_bf16(
+    ngram_ids: torch.Tensor,
+    lookup_table: torch.Tensor,
+    multipliers: torch.Tensor,
+    local_primes: torch.Tensor,
+    local_offsets: torch.Tensor,
+    table_mem: torch.Tensor,
+    head_norm: torch.Tensor,
+    *,
+    local_start: int,
+    heads_per_ngram: int,
+    pad_id: int,
+) -> torch.Tensor:
+    """Single-kernel Engram hash + direct VRAM/UVA table gather + FP8 unpack + RMSNorm -> (T, H_L*D) BF16."""
+    t_len = ngram_ids.shape[0]
+    local_heads, d = head_norm.shape
+    codes = table_mem[:, :d].view(torch.float8_e4m3fn)
+    scales = table_mem.view(torch.bfloat16)[:, d // 2]
+    out = torch.empty((t_len * local_heads, d), dtype=torch.bfloat16, device=ngram_ids.device)
+    BLOCK = triton.next_power_of_2(d)
+    with torch.cuda.device(ngram_ids.device):
+        _engram_hash_unpack_norm_kernel[(t_len * local_heads,)](
+            ngram_ids, lookup_table, multipliers, local_primes, local_offsets,
+            codes, scales, head_norm, out,
+            codes.stride(0), scales.stride(0), head_norm.stride(0),
+            VLEN=int(lookup_table.shape[0]), PAD_ID=int(pad_id),
+            LOCAL_START=int(local_start), HEADS_PER_NG=int(heads_per_ngram),
+            H_L=local_heads, D=d, BLOCK=BLOCK, eps=_BF16_EPS,
+            num_warps=2, **_MATH,
+        )
+    return out.view(t_len, local_heads * d)
