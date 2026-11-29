@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import torch
 import torch.nn.functional as F
@@ -30,14 +31,17 @@ from .triton_ops import (
     sliding_mla_flash_attn,
 )
 
-_EXL3_EXT_PATH = "/work/exl3_ext_venv"
-
 
 def _ext():
-    if _EXL3_EXT_PATH not in sys.path:
-        sys.path.insert(0, _EXL3_EXT_PATH)
-    import exllamav3_ext as ext
-    return ext
+    try:
+        import exllamav3_ext as ext
+        return ext
+    except ImportError:
+        ext_path = os.environ.get("EXL3_EXT_PATH")
+        if ext_path and ext_path not in sys.path:
+            sys.path.insert(0, ext_path)
+        import exllamav3_ext as ext
+        return ext
 
 
 def _rope_inv_freq(theta: float, rope_dim: int, device: torch.device) -> torch.Tensor:

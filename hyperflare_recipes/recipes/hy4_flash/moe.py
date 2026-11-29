@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import torch
 import torch.nn.functional as F
@@ -14,15 +15,19 @@ from .config import ModelConfig
 from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16
 from .weights import EXL3ExpertsWeight
 
-_EXL3_EXT_PATH = "/work/exl3_ext_venv"
 _MOE_TILE = 48  # Decode/spec threshold for exl3_moe_coop (48 * 16 = 768 <= 1024 MAX_SLOTS)
 
 
 def _ext():
-    if _EXL3_EXT_PATH not in sys.path:
-        sys.path.insert(0, _EXL3_EXT_PATH)
-    import exllamav3_ext as ext
-    return ext
+    try:
+        import exllamav3_ext as ext
+        return ext
+    except ImportError:
+        ext_path = os.environ.get("EXL3_EXT_PATH")
+        if ext_path and ext_path not in sys.path:
+            sys.path.insert(0, ext_path)
+        import exllamav3_ext as ext
+        return ext
 
 
 def rms_norm_fp32_out(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
