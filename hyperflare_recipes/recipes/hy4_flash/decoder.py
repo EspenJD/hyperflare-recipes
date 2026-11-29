@@ -38,25 +38,30 @@ class StepMeta:
     safe_pos: torch.Tensor
     safe_row: torch.Tensor
     pf_write_live: torch.Tensor | None
+    idx_write_live_i8: torch.Tensor
     valid_page: torch.Tensor
+    valid_kpool: torch.Tensor
     safe_page: torch.Tensor
     g_in_page: torch.Tensor
-    member_flat: torch.Tensor
     g_start_pos: torch.Tensor
     own_g: torch.Tensor
 
     @classmethod
     def build(cls, metadata, config: ModelConfig, mode: str) -> "StepMeta":
+        from .pool import IDX_TAIL_SLOTS
+
         pos = metadata.positions.to(torch.int64)
         live = pos >= 0
         live_i8 = live.to(torch.int8)
         safe_pos = torch.where(live, pos, 0)
-        req_state = metadata.state_rows.to(torch.int64).index_select(0, metadata.requests.to(torch.int64))
+        req_idx = metadata.requests.to(torch.int64)
+        req_state = metadata.state_rows.to(torch.int64).index_select(0, req_idx)
         safe_row = torch.where(live, req_state, 0)
+        req_end = metadata.starts.to(torch.int64).index_select(0, req_idx) + metadata.lengths.to(torch.int64).index_select(0, req_idx)
         pf_write_live = None
         if mode == "prefill":
-            end_pos = metadata.starts[0].to(torch.int64) + metadata.lengths[0].to(torch.int64)
-            pf_write_live = live & (pos >= (end_pos - config.sliding_window))
+            pf_write_live = live & (pos >= (req_end - config.sliding_window))
+        idx_write_live_i8 = (live & (pos >= (req_end - IDX_TAIL_SLOTS))).to(torch.int8)
 
         r = config.index_ratio
         tok_bt = metadata.token_page_table
@@ -64,18 +69,17 @@ class StepMeta:
         p_idx = (safe_pos // PAGE_TOKENS).clamp(0, max_pages - 1)
         phys_page = tok_bt.gather(1, p_idx.view(-1, 1)).squeeze(1).to(torch.int64)
         valid_page = live & (phys_page >= 0)
+        valid_kpool = valid_page & ((safe_pos % r) == (r - 1))
         safe_page = torch.where(valid_page, phys_page, 0)
         off_in_page = torch.where(valid_page, safe_pos % PAGE_TOKENS, 0)
         g_in_page = off_in_page // r
-        ar4 = torch.arange(r, device=pos.device, dtype=torch.int64).view(1, r)
-        member_flat = (safe_page.view(-1, 1) * PAGE_TOKENS + (g_in_page * r).view(-1, 1) + ar4).reshape(-1)
         own_g = safe_pos // r
         g_start_pos = own_g * r
         return cls(
             pos=pos, live=live, live_i8=live_i8, safe_pos=safe_pos, safe_row=safe_row,
-            pf_write_live=pf_write_live,
-            valid_page=valid_page, safe_page=safe_page, g_in_page=g_in_page,
-            member_flat=member_flat, g_start_pos=g_start_pos, own_g=own_g,
+            pf_write_live=pf_write_live, idx_write_live_i8=idx_write_live_i8,
+            valid_page=valid_page, valid_kpool=valid_kpool, safe_page=safe_page, g_in_page=g_in_page,
+            g_start_pos=g_start_pos, own_g=own_g,
         )
 
 

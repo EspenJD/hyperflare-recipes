@@ -22,6 +22,25 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig
 
+def hadamard_32(device=None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Normalized 32x32 symmetric orthogonal Walsh-Hadamard matrix (H32^T = H32, H32^2 = I)."""
+    h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+    for _ in range(5):
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return (h * (32.0 ** -0.5)).to(dtype).contiguous()
+
+
+def _rotate_mla_weights_h32(w_uk: torch.Tensor, w_uv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold block-diagonal H32 into absorbed MLA weights: w_uk @ H32 and H32 @ w_uv."""
+    h32 = hadamard_32(device=w_uk.device, dtype=torch.float32)
+    lh, nope, kv_rank = w_uk.shape
+    vd = w_uv.shape[-1]
+    nb = kv_rank // 32
+    w_uk_rot = torch.matmul(w_uk.float().view(lh, nope, nb, 32), h32).view(lh, nope, kv_rank)
+    w_uv_rot = torch.einsum("ij,lgjd->lgid", h32, w_uv.float().view(lh, nb, 32, vd)).reshape(lh, kv_rank, vd)
+    return w_uk_rot.contiguous(), w_uv_rot.contiguous()
+
+
 
 @dataclass(frozen=True)
 class EXL3ExpertsWeight:
@@ -232,8 +251,12 @@ class ModelWeights:
                     f"{a}.kv_b_proj.weight",
                     (slice(h0 * (nope + vd), h1 * (nope + vd)), slice(None)),
                 ).view(lh, nope + vd, kv_rank)
-                layer["w_uk"] = to_dev(kv_b[:, :nope, :], torch.float16)
-                layer["w_uv"] = to_dev(kv_b[:, nope:, :].transpose(1, 2), torch.float16)
+                w_uk_cpu = kv_b[:, :nope, :]
+                w_uv_cpu = kv_b[:, nope:, :].transpose(1, 2)
+                if is_idx:
+                    w_uk_cpu, w_uv_cpu = _rotate_mla_weights_h32(w_uk_cpu, w_uv_cpu)
+                layer["w_uk"] = to_dev(w_uk_cpu, torch.float16)
+                layer["w_uv"] = to_dev(w_uv_cpu, torch.float16)
 
                 if is_idx:
                     c = f"{a}.compressed_indexer"
@@ -456,6 +479,7 @@ class ModelWeights:
                     d_kv_b = read_cpu(f"{ap}.kv_b_proj.weight").view(config.num_heads(target_l), config.qk_nope_head_dim + config.v_head_dim, config.kv_lora_rank)[dh0:dh1]
                     d_w_uk = d_kv_b[:, : config.qk_nope_head_dim, :].contiguous()
                     d_w_uv = d_kv_b[:, config.qk_nope_head_dim :, :].transpose(1, 2).contiguous()
+                    d_w_uk, d_w_uv = _rotate_mla_weights_h32(d_w_uk, d_w_uv)
                     d_gate_w = read_cpu(f"{ap}.linear_gate.weight").view(config.num_heads(target_l), config.v_head_dim, config.hidden)[dh0:dh1]
                     d_o_w = read_cpu(f"{ap}.o_proj.weight").view(config.hidden, config.num_heads(target_l), config.v_head_dim)[:, dh0:dh1, :]
                     d_sinks = read_cpu(f"{ap}.learnable_sink_param").reshape(-1)[dh0:dh1]

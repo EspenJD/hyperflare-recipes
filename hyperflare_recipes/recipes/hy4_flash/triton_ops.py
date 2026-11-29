@@ -952,17 +952,19 @@ def sliding_mla_flash_attn(
 
 
 # ---------------------------------------------------------------------------
-# 5. Indexed DSA-MLA: Paged Write, Paged Indexer Scorer, Cand Builder, FlashDSA
+# 5. Indexed DSA-MLA: Paged Q8-H32/INT8 Write, idx_tail Ring, Indexer, FlashDSA
 # ---------------------------------------------------------------------------
 
 @triton.jit
-def _indexed_write_planes_kernel(
-    ckv_pages_ptr, kpe_pages_ptr, kidx_pages_ptr,
-    ckv_ptr, kpe_ptr, tk_ptr,
+def _indexed_write_planes_q8_kernel(
+    ckv_q_ptr, ckv_s_ptr, kpe_q_ptr, kpe_s_ptr,
+    ckv_ptr, kpe_ptr, h32_ptr,
     bt_ptr, pos_ptr, live_ptr,
     bt_s0, max_pages,
-    PAGE_TOKENS: tl.constexpr, D_C: tl.constexpr, D_R: tl.constexpr, D_I: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr, D_C: tl.constexpr, D_R: tl.constexpr,
+    G_C: tl.constexpr, G_R: tl.constexpr,
 ):
+    """Quantize and scatter indexed KV: ckv -> Q8-H32 (int8 + fp16/32), kpe -> INT8-32 (int8 + fp16/32)."""
     t = tl.program_id(0).to(tl.int64)
     if tl.load(live_ptr + t) == 0:
         return
@@ -971,14 +973,91 @@ def _indexed_write_planes_kernel(
     page = tl.load(bt_ptr + t * bt_s0 + pidx).to(tl.int64)
     if page < 0:
         return
-    off = p % PAGE_TOKENS
-    flat = page * PAGE_TOKENS + off
-    dc = tl.arange(0, D_C)
-    tl.store(ckv_pages_ptr + flat * D_C + dc, tl.load(ckv_ptr + t * D_C + dc))
-    dr = tl.arange(0, D_R)
-    tl.store(kpe_pages_ptr + flat * D_R + dr, tl.load(kpe_ptr + t * D_R + dr))
+    flat = page * PAGE_TOKENS + (p % PAGE_TOKENS)
+
+    # ckv: (16, 32) @ H32 (32, 32) -> symmetric INT8 with per-32 FP16 absmax
+    gc = tl.arange(0, G_C)
+    d32 = tl.arange(0, 32)
+    ckv_2d = tl.load(ckv_ptr + t * D_C + gc[:, None] * 32 + d32[None, :]).to(tl.float32)
+    h32 = tl.load(h32_ptr + d32[:, None] * 32 + d32[None, :]).to(tl.float32)
+    ckv_rot = tl.dot(ckv_2d, h32, out_dtype=tl.float32, input_precision="ieee")
+    sc_f16 = tl.maximum(tl.max(tl.abs(ckv_rot), axis=1) / 127.0, 1e-8).to(tl.float16)
+    sc_f32 = sc_f16.to(tl.float32)
+    q_c = tl.extra.cuda.libdevice.rint(ckv_rot / sc_f32[:, None])
+    q_c = tl.minimum(tl.maximum(q_c, -127.0), 127.0).to(tl.int8)
+    tl.store(ckv_q_ptr + flat * D_C + gc[:, None] * 32 + d32[None, :], q_c)
+    tl.store(ckv_s_ptr + flat * G_C + gc, sc_f16)
+
+    # kpe: (2, 32) unrotated INT8 with per-32 FP16 absmax
+    gr = tl.arange(0, G_R)
+    kpe_2d = tl.load(kpe_ptr + t * D_R + gr[:, None] * 32 + d32[None, :]).to(tl.float32)
+    sr_f16 = tl.maximum(tl.max(tl.abs(kpe_2d), axis=1) / 127.0, 1e-8).to(tl.float16)
+    sr_f32 = sr_f16.to(tl.float32)
+    q_r = tl.extra.cuda.libdevice.rint(kpe_2d / sr_f32[:, None])
+    q_r = tl.minimum(tl.maximum(q_r, -127.0), 127.0).to(tl.int8)
+    tl.store(kpe_q_ptr + flat * D_R + gr[:, None] * 32 + d32[None, :], q_r)
+    tl.store(kpe_s_ptr + flat * G_R + gr, sr_f16)
+
+
+@triton.jit
+def _idx_tail_gather_members_kernel(
+    tail_ptr, tk_ptr,
+    row_ptr, pos_ptr, live_ptr,
+    out_ptr,
+    st_r, st_s,
+    T,
+    TAIL_SLOTS: tl.constexpr, R: tl.constexpr, D_I: tl.constexpr,
+):
+    """Gather 4-token group members from current tk + prior-step idx_tail ring (read-only, zero race)."""
+    t = tl.program_id(0).to(tl.int64)
     di = tl.arange(0, D_I)
-    tl.store(kidx_pages_ptr + flat * D_I + di, tl.load(tk_ptr + t * D_I + di))
+    if tl.load(live_ptr + t) == 0:
+        for m in tl.static_range(0, R):
+            tl.store(out_ptr + (t * R + m) * D_I + di, tl.zeros((D_I,), tl.float16))
+        return
+    p = tl.load(pos_ptr + t).to(tl.int64)
+    rem = p % R
+    if rem != (R - 1):
+        # Only rem == R-1 commits k_pool; zero-fill non-completing rows deterministically.
+        for m in tl.static_range(0, R):
+            tl.store(out_ptr + (t * R + m) * D_I + di, tl.zeros((D_I,), tl.float16))
+        return
+    row = tl.load(row_ptr + t).to(tl.int64)
+    g_start = p - rem
+    for m in tl.static_range(0, R):
+        delta = (R - 1) - m
+        t_prev = t - delta
+        in_step = False
+        if t_prev >= 0:
+            if tl.load(live_ptr + t_prev) != 0:
+                if tl.load(row_ptr + t_prev).to(tl.int64) == row:
+                    if tl.load(pos_ptr + t_prev).to(tl.int64) == (g_start + m):
+                        in_step = True
+        if in_step:
+            val = tl.load(tk_ptr + t_prev * D_I + di)
+        else:
+            slot = (g_start + m) % TAIL_SLOTS
+            val = tl.load(tail_ptr + row * st_r + slot * st_s + di)
+        tl.store(out_ptr + (t * R + m) * D_I + di, val)
+
+
+@triton.jit
+def _idx_tail_update_kernel(
+    tail_ptr, tk_ptr,
+    row_ptr, pos_ptr, write_live_ptr,
+    st_r, st_s,
+    TAIL_SLOTS: tl.constexpr, D_I: tl.constexpr,
+):
+    """Scatter last <= TAIL_SLOTS token keys per request into idx_tail[row, pos % TAIL_SLOTS]."""
+    t = tl.program_id(0).to(tl.int64)
+    if tl.load(write_live_ptr + t) == 0:
+        return
+    row = tl.load(row_ptr + t).to(tl.int64)
+    p = tl.load(pos_ptr + t).to(tl.int64)
+    slot = p % TAIL_SLOTS
+    di = tl.arange(0, D_I)
+    val = tl.load(tk_ptr + t * D_I + di)
+    tl.store(tail_ptr + row * st_r + slot * st_s + di, val)
 
 
 @triton.jit
@@ -1003,39 +1082,76 @@ def indexed_write_kpool(
     pooled: torch.Tensor,
     safe_page: torch.Tensor,
     g_in_page: torch.Tensor,
-    valid_page: torch.Tensor,
+    valid_kpool: torch.Tensor,
 ) -> None:
     T, HD = pooled.shape
     _indexed_write_kpool_kernel[(T,)](
-        kpool_pages, pooled, safe_page, g_in_page, valid_page,
+        kpool_pages, pooled, safe_page, g_in_page, valid_kpool,
         kpool_pages.stride(0), kpool_pages.stride(1),
         pooled.stride(0),
         HD=HD, num_warps=4,
     )
 
 
-def indexed_write_planes(
-    ckv_pages: torch.Tensor,
-    kpe_pages: torch.Tensor,
-    kidx_pages: torch.Tensor,
+def indexed_write_planes_q8(
+    ckv_q_pages: torch.Tensor,
+    ckv_s_pages: torch.Tensor,
+    kpe_q_pages: torch.Tensor,
+    kpe_s_pages: torch.Tensor,
     ckv: torch.Tensor,
     k_pe: torch.Tensor,
-    tk: torch.Tensor,
+    h32_fp32: torch.Tensor,
     tok_bt: torch.Tensor,
     pos: torch.Tensor,
     live: torch.Tensor,
+    *,
+    live_i8: torch.Tensor | None = None,
 ) -> None:
     T = ckv.shape[0]
+    if live_i8 is None:
+        live_i8 = live.to(torch.int8)
     with torch.cuda.device(ckv.device):
-        _indexed_write_planes_kernel[(T,)](
-            ckv_pages, kpe_pages, kidx_pages,
-            ckv, k_pe, tk,
-            tok_bt, pos, live.to(torch.int8),
+        _indexed_write_planes_q8_kernel[(T,)](
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+            ckv, k_pe, h32_fp32,
+            tok_bt, pos, live_i8,
             tok_bt.stride(0), tok_bt.shape[1],
-            PAGE_TOKENS=ckv_pages.shape[1],
-            D_C=ckv.shape[-1], D_R=k_pe.shape[-1], D_I=tk.shape[-1],
+            PAGE_TOKENS=ckv_q_pages.shape[1],
+            D_C=ckv.shape[-1], D_R=k_pe.shape[-1],
+            G_C=ckv.shape[-1] // 32, G_R=k_pe.shape[-1] // 32,
             num_warps=4,
         )
+
+
+def indexed_idx_tail_members_and_update(
+    idx_tail: torch.Tensor,
+    tk: torch.Tensor,
+    safe_row: torch.Tensor,
+    safe_pos: torch.Tensor,
+    live_i8: torch.Tensor,
+    idx_write_live_i8: torch.Tensor,
+    r: int,
+) -> torch.Tensor:
+    T, D_I = tk.shape
+    members = torch.empty((T, r, D_I), dtype=tk.dtype, device=tk.device)
+    with torch.cuda.device(tk.device):
+        _idx_tail_gather_members_kernel[(T,)](
+            idx_tail, tk,
+            safe_row, safe_pos, live_i8,
+            members,
+            idx_tail.stride(0), idx_tail.stride(1),
+            T,
+            TAIL_SLOTS=idx_tail.shape[1], R=r, D_I=D_I,
+            num_warps=4,
+        )
+        _idx_tail_update_kernel[(T,)](
+            idx_tail, tk,
+            safe_row, safe_pos, idx_write_live_i8,
+            idx_tail.stride(0), idx_tail.stride(1),
+            TAIL_SLOTS=idx_tail.shape[1], D_I=D_I,
+            num_warps=4,
+        )
+    return members
 
 
 @triton.jit
@@ -1157,16 +1273,18 @@ def expand_cand_pos(
 
 @triton.jit
 def _paged_dsa_mla_split_kernel(
-    ql_ptr, qp_ptr, ckv_pages_ptr, kpe_pages_ptr,
+    ql_ptr, qp_ptr,
+    ckv_q_ptr, ckv_s_ptr, kpe_q_ptr, kpe_s_ptr,
     bt_ptr, cand_ptr, live_ptr,
     acc_ptr, lse_ptr,
     sql_t, sql_h, sqp_t, sqp_h, sbt_t, scand_t,
     sm_scale, max_pages,
     H: tl.constexpr, PAGE_TOKENS: tl.constexpr,
     D_C: tl.constexpr, D_R: tl.constexpr,
+    G_C: tl.constexpr, G_R: tl.constexpr,
     N_CAND: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    """Zero-copy FlashDSA-MLA directly over paged ckv/kpe using cand_pos (decode & verify)."""
+    """Zero-copy FlashDSA-MLA directly over Q8-H32 ckv + INT8-32 kpe paged KV (decode & verify)."""
     t = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
     sp = tl.program_id(2)
@@ -1175,6 +1293,8 @@ def _paged_dsa_mla_split_kernel(
     hm = h_offs < H
     dc = tl.arange(0, D_C)
     dr = tl.arange(0, D_R)
+    dgc = tl.arange(0, G_C)
+    dgr = tl.arange(0, G_R)
     out_base = (t * H + h_offs) * SPLIT_K + sp
 
     if tl.load(live_ptr + t) == 0:
@@ -1206,8 +1326,13 @@ def _paged_dsa_mla_split_kernel(
             page = tl.maximum(page, 0)
             flat = page * PAGE_TOKENS + (safe_cp % PAGE_TOKENS)
 
-            kc = tl.load(ckv_pages_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0.0)
-            kr = tl.load(kpe_pages_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0.0)
+            kc_q = tl.load(ckv_q_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kc_s = tl.load(ckv_s_ptr + flat[:, None] * G_C + dgc[None, :], mask=valid[:, None], other=0.0)
+            kc = tl.reshape(tl.reshape(kc_q, (BK, G_C, 32)) * kc_s[:, :, None], (BK, D_C))
+
+            kr_q = tl.load(kpe_q_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kr_s = tl.load(kpe_s_ptr + flat[:, None] * G_R + dgr[None, :], mask=valid[:, None], other=0.0)
+            kr = tl.reshape(tl.reshape(kr_q, (BK, G_R, 32)) * kr_s[:, :, None], (BK, D_R))
 
             sc = (tl.dot(q_lat, tl.trans(kc), out_dtype=tl.float32) + tl.dot(q_pe, tl.trans(kr), out_dtype=tl.float32)) * sm_scale
             sc = tl.where(valid[None, :], sc, float("-inf"))
@@ -1229,15 +1354,18 @@ def _paged_dsa_mla_split_kernel(
 
 @triton.jit
 def _paged_dsa_mla_prefill_direct_kernel(
-    ql_ptr, qp_ptr, ckv_pages_ptr, kpe_pages_ptr, sinks_ptr,
+    ql_ptr, qp_ptr,
+    ckv_q_ptr, ckv_s_ptr, kpe_q_ptr, kpe_s_ptr,
+    sinks_ptr,
     bt_ptr, cand_ptr, live_ptr, out_ptr,
     sql_t, sql_h, sqp_t, sqp_h, sout_t, sout_h, sbt_t, scand_t,
     sm_scale, max_pages,
     H: tl.constexpr, PAGE_TOKENS: tl.constexpr,
     D_C: tl.constexpr, D_R: tl.constexpr,
+    G_C: tl.constexpr, G_R: tl.constexpr,
     N_CAND: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr,
 ):
-    """Direct-sink BH=32 prefill FlashDSA-MLA: 2x fewer scattered KV loads, zero acc/lse buffer & combine."""
+    """Direct-sink prefill FlashDSA-MLA over Q8-H32 ckv + INT8-32 kpe paged KV."""
     t = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
 
@@ -1245,6 +1373,8 @@ def _paged_dsa_mla_prefill_direct_kernel(
     hm = h_offs < H
     dc = tl.arange(0, D_C)
     dr = tl.arange(0, D_R)
+    dgc = tl.arange(0, G_C)
+    dgr = tl.arange(0, G_R)
 
     if tl.load(live_ptr + t) == 0:
         tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], tl.zeros((BH, D_C), tl.float16), mask=hm[:, None])
@@ -1270,8 +1400,13 @@ def _paged_dsa_mla_prefill_direct_kernel(
             page = tl.maximum(page, 0)
             flat = page * PAGE_TOKENS + (safe_cp % PAGE_TOKENS)
 
-            kc = tl.load(ckv_pages_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0.0)
-            kr = tl.load(kpe_pages_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0.0)
+            kc_q = tl.load(ckv_q_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kc_s = tl.load(ckv_s_ptr + flat[:, None] * G_C + dgc[None, :], mask=valid[:, None], other=0.0)
+            kc = tl.reshape(tl.reshape(kc_q, (BK, G_C, 32)) * kc_s[:, :, None], (BK, D_C))
+
+            kr_q = tl.load(kpe_q_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kr_s = tl.load(kpe_s_ptr + flat[:, None] * G_R + dgr[None, :], mask=valid[:, None], other=0.0)
+            kr = tl.reshape(tl.reshape(kr_q, (BK, G_R, 32)) * kr_s[:, :, None], (BK, D_R))
 
             sc = (tl.dot(q_lat, tl.trans(kc), out_dtype=tl.float32) + tl.dot(q_pe, tl.trans(kr), out_dtype=tl.float32)) * sm_scale
             sc = tl.where(valid[None, :], sc, float("-inf"))
@@ -1291,8 +1426,10 @@ def _paged_dsa_mla_prefill_direct_kernel(
 def paged_dsa_mla_flash_attn(
     q_lat: torch.Tensor,
     q_pe: torch.Tensor,
-    ckv_pages: torch.Tensor,
-    kpe_pages: torch.Tensor,
+    ckv_q_pages: torch.Tensor,
+    ckv_s_pages: torch.Tensor,
+    kpe_q_pages: torch.Tensor,
+    kpe_s_pages: torch.Tensor,
     sinks: torch.Tensor,
     tok_bt: torch.Tensor,
     cand_pos: torch.Tensor,
@@ -1313,16 +1450,18 @@ def paged_dsa_mla_flash_attn(
         BK = 32
         with torch.cuda.device(q_lat.device):
             _paged_dsa_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
-                q_lat, q_pe, ckv_pages, kpe_pages, sinks,
+                q_lat, q_pe,
+                ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+                sinks,
                 tok_bt, cand_pos, live_i8, out,
                 q_lat.stride(0), q_lat.stride(1),
                 q_pe.stride(0), q_pe.stride(1),
                 out.stride(0), out.stride(1),
                 tok_bt.stride(0), cand_pos.stride(0),
                 sm_scale, tok_bt.shape[1],
-                H=H, PAGE_TOKENS=ckv_pages.shape[1],
-                D_C=D_C, D_R=D_R, N_CAND=N_CAND,
-                BH=BH, BK=BK,
+                H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
+                D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
+                N_CAND=N_CAND, BH=BH, BK=BK,
                 num_warps=8, num_stages=3,
             )
         return out
@@ -1334,16 +1473,17 @@ def paged_dsa_mla_flash_attn(
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
     with torch.cuda.device(q_lat.device):
         _paged_dsa_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
-            q_lat, q_pe, ckv_pages, kpe_pages,
+            q_lat, q_pe,
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
             tok_bt, cand_pos, live_i8,
             acc, lse,
             q_lat.stride(0), q_lat.stride(1),
             q_pe.stride(0), q_pe.stride(1),
             tok_bt.stride(0), cand_pos.stride(0),
             sm_scale, tok_bt.shape[1],
-            H=H, PAGE_TOKENS=ckv_pages.shape[1],
-            D_C=D_C, D_R=D_R, N_CAND=N_CAND,
-            BH=BH, BK=BK, SPLIT_K=SPLIT_K,
+            H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
+            D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
+            N_CAND=N_CAND, BH=BH, BK=BK, SPLIT_K=SPLIT_K,
             num_warps=4, num_stages=3,
         )
         _mla_combine_sinks_kernel[(T, H)](
@@ -1355,14 +1495,14 @@ def paged_dsa_mla_flash_attn(
 
 
 # ---------------------------------------------------------------------------
-# 6. DFly2 Read-Only Paged + Private Causal Block FlashMLA with Sinks
+# 6. DFly2 Read-Only Paged (Q8-H32/INT8-32) + Private Causal Block FlashMLA
 # ---------------------------------------------------------------------------
 
 @triton.jit
 def _dfly_paged_mla_split_kernel(
     ql_ptr, qp_ptr,
     b_ckv_ptr, b_kpe_ptr,
-    ckv_pages_ptr, kpe_pages_ptr,
+    ckv_q_ptr, ckv_s_ptr, kpe_q_ptr, kpe_s_ptr,
     bt_ptr, snaps_ptr, starts_ptr, active_ptr,
     acc_ptr, lse_ptr,
     sql_t, sql_h, sqp_t, sqp_h,
@@ -1370,10 +1510,11 @@ def _dfly_paged_mla_split_kernel(
     sm_scale, max_pages,
     W: tl.constexpr, H: tl.constexpr, PAGE_TOKENS: tl.constexpr,
     D_C: tl.constexpr, D_R: tl.constexpr,
+    G_C: tl.constexpr, G_R: tl.constexpr,
     K_SNAP: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    """Read-only FlashMLA for DFly2 block row (b, j): target paged KV + private causal block."""
-    t = tl.program_id(0).to(tl.int64)  # b * W + j
+    """Read-only FlashMLA for DFly2 block row (b, j): Q8-H32/INT8 target KV + H32-rotated causal block."""
+    t = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
     sp = tl.program_id(2)
     b = t // W
@@ -1383,6 +1524,8 @@ def _dfly_paged_mla_split_kernel(
     hm = h_offs < H
     dc = tl.arange(0, D_C)
     dr = tl.arange(0, D_R)
+    dgc = tl.arange(0, G_C)
+    dgr = tl.arange(0, G_R)
     out_base = (t * H + h_offs) * SPLIT_K + sp
 
     if tl.load(active_ptr + b) == 0:
@@ -1415,8 +1558,13 @@ def _dfly_paged_mla_split_kernel(
             page = tl.maximum(page, 0)
             flat = page * PAGE_TOKENS + (safe_cp % PAGE_TOKENS)
 
-            kc = tl.load(ckv_pages_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0.0)
-            kr = tl.load(kpe_pages_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0.0)
+            kc_q = tl.load(ckv_q_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kc_s = tl.load(ckv_s_ptr + flat[:, None] * G_C + dgc[None, :], mask=valid[:, None], other=0.0)
+            kc = tl.reshape(tl.reshape(kc_q, (BK, G_C, 32)) * kc_s[:, :, None], (BK, D_C))
+
+            kr_q = tl.load(kpe_q_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0).to(tl.float16)
+            kr_s = tl.load(kpe_s_ptr + flat[:, None] * G_R + dgr[None, :], mask=valid[:, None], other=0.0)
+            kr = tl.reshape(tl.reshape(kr_q, (BK, G_R, 32)) * kr_s[:, :, None], (BK, D_R))
 
             sc = (tl.dot(q_lat, tl.trans(kc), out_dtype=tl.float32) + tl.dot(q_pe, tl.trans(kr), out_dtype=tl.float32)) * sm_scale
             sc = tl.where(valid[None, :], sc, float("-inf"))
@@ -1455,10 +1603,12 @@ def _dfly_paged_mla_split_kernel(
 def dfly_paged_mla_flash_attn(
     q_lat: torch.Tensor,
     q_pe: torch.Tensor,
-    block_ckv: torch.Tensor,
+    block_ckv_rot: torch.Tensor,
     block_kpe: torch.Tensor,
-    ckv_pages: torch.Tensor,
-    kpe_pages: torch.Tensor,
+    ckv_q_pages: torch.Tensor,
+    ckv_s_pages: torch.Tensor,
+    kpe_q_pages: torch.Tensor,
+    kpe_s_pages: torch.Tensor,
     sinks: torch.Tensor,
     page_tables: torch.Tensor,
     snaps: torch.Tensor,
@@ -1467,7 +1617,7 @@ def dfly_paged_mla_flash_attn(
     sm_scale: float,
     width: int,
 ) -> torch.Tensor:
-    """Read-only DFly2 FlashMLA over target paged KV + private causal block rows."""
+    """Read-only DFly2 FlashMLA over Q8-H32/INT8 target paged KV + H32-rotated causal block rows."""
     T, H, D_C = q_lat.shape
     D_R = q_pe.shape[-1]
     K_SNAP = snaps.shape[1]
@@ -1483,17 +1633,17 @@ def dfly_paged_mla_flash_attn(
     out = out_ht.transpose(0, 1)
     with torch.cuda.device(q_lat.device):
         _dfly_paged_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
-            q_lat, q_pe, block_ckv, block_kpe,
-            ckv_pages, kpe_pages,
+            q_lat, q_pe, block_ckv_rot, block_kpe,
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
             page_tables, snaps, starts, act_i8,
             acc, lse,
             q_lat.stride(0), q_lat.stride(1),
             q_pe.stride(0), q_pe.stride(1),
             page_tables.stride(0), snaps.stride(0),
             sm_scale, page_tables.shape[1],
-            W=width, H=H, PAGE_TOKENS=ckv_pages.shape[1],
-            D_C=D_C, D_R=D_R, K_SNAP=K_SNAP,
-            BH=BH, BK=BK, SPLIT_K=SPLIT_K,
+            W=width, H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
+            D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
+            K_SNAP=K_SNAP, BH=BH, BK=BK, SPLIT_K=SPLIT_K,
             num_warps=4, num_stages=NS,
         )
         _mla_combine_sinks_kernel[(T, H)](

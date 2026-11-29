@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paged indexed-MLA KV cache and continuation state for Hy4-flash."""
+"""Paged Q8-H32/INT8 indexed-MLA KV cache (~1.23M tokens) and continuation state for Hy4-flash."""
 
 from __future__ import annotations
 
@@ -11,14 +11,19 @@ from ignition.components.state import StateLayout
 
 from .config import ModelConfig, PAGE_TOKENS
 
+IDX_TAIL_SLOTS = 16  # > (index_ratio - 1) + max_verify_width (3 + 6 = 9) => rollback-safe
+
 
 def page_specs(config: ModelConfig):
-    """Per-page buffers for the 12 indexed DSA-MLA layers (~2.16 MiB/page)."""
+    """Per-page buffers for the 12 indexed DSA-MLA layers (~0.99 MiB/page, 676 B/tok/layer)."""
     group_records = PAGE_TOKENS // config.index_ratio
+    ckv_groups = config.kv_lora_rank // 32
+    kpe_groups = config.qk_rope_head_dim // 32
     for i in config.indexed_layers:
-        yield f"layer{i}.ckv", (PAGE_TOKENS * config.kv_lora_rank * 2,)
-        yield f"layer{i}.kpe", (PAGE_TOKENS * config.qk_rope_head_dim * 2,)
-        yield f"layer{i}.k_idx", (PAGE_TOKENS * config.index_head_dim * 2,)
+        yield f"layer{i}.ckv_q", (PAGE_TOKENS * config.kv_lora_rank,)
+        yield f"layer{i}.ckv_s", (PAGE_TOKENS * ckv_groups * 2,)
+        yield f"layer{i}.kpe_q", (PAGE_TOKENS * config.qk_rope_head_dim,)
+        yield f"layer{i}.kpe_s", (PAGE_TOKENS * kpe_groups * 2,)
         yield f"layer{i}.k_pool", (group_records * config.index_head_dim * 2,)
 
 
@@ -27,12 +32,14 @@ def page_bytes(config: ModelConfig) -> int:
 
 
 def continuation_layout(config: ModelConfig) -> StateLayout:
-    """Per-request state: 30 sliding rings + 12 indexed partial pages + Engram 2-token history."""
+    """Per-request state: 30 sliding rings + 12 idx_tail rings + 12 indexed partial pages + Engram history."""
     regions = []
     w = config.sliding_window
     for i in config.sliding_layers:
         regions.append((f"layer{i}.win_ckv", (w, config.kv_lora_rank), torch.float16))
         regions.append((f"layer{i}.win_kpe", (w, config.qk_rope_head_dim), torch.float16))
+    for i in config.indexed_layers:
+        regions.append((f"layer{i}.idx_tail", (IDX_TAIL_SLOTS, config.index_head_dim), torch.float16))
     for name, shape in page_specs(config):
         regions.append((name, shape, torch.uint8))
     regions.extend((
@@ -78,15 +85,22 @@ class ContinuationPool(PagedStateStorage):
             config,
         )
 
-    def indexed_planes(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (ckv, kpe, k_idx, k_pool) paged tensors for an indexed layer."""
+    def indexed_planes(
+        self, layer: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (ckv_q, ckv_s, kpe_q, kpe_s, k_pool) paged tensors for an indexed layer."""
         c = self.config
         g = PAGE_TOKENS // c.index_ratio
-        ckv = self.pages[f"layer{layer}.ckv"].view(torch.float16).view(-1, PAGE_TOKENS, c.kv_lora_rank)
-        kpe = self.pages[f"layer{layer}.kpe"].view(torch.float16).view(-1, PAGE_TOKENS, c.qk_rope_head_dim)
-        k_idx = self.pages[f"layer{layer}.k_idx"].view(torch.float16).view(-1, PAGE_TOKENS, c.index_head_dim)
+        ckv_q = self.pages[f"layer{layer}.ckv_q"].view(torch.int8).view(-1, PAGE_TOKENS, c.kv_lora_rank)
+        ckv_s = self.pages[f"layer{layer}.ckv_s"].view(torch.float16).view(-1, PAGE_TOKENS, c.kv_lora_rank // 32)
+        kpe_q = self.pages[f"layer{layer}.kpe_q"].view(torch.int8).view(-1, PAGE_TOKENS, c.qk_rope_head_dim)
+        kpe_s = self.pages[f"layer{layer}.kpe_s"].view(torch.float16).view(-1, PAGE_TOKENS, c.qk_rope_head_dim // 32)
         k_pool = self.pages[f"layer{layer}.k_pool"].view(torch.float16).view(-1, g, c.index_head_dim)
-        return ckv, kpe, k_idx, k_pool
+        return ckv_q, ckv_s, kpe_q, kpe_s, k_pool
+
+    def idx_tail(self, layer: int) -> torch.Tensor:
+        """Return per-state-row (IDX_TAIL_SLOTS, index_head_dim) FP16 token-key ring."""
+        return self.reserved_region(f"layer{layer}.idx_tail")
 
     def sliding_ring(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return per-state-row (win_ckv, win_kpe) ring tensors for a sliding layer."""

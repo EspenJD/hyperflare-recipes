@@ -27,7 +27,7 @@ from .triton_ops import (
 )
 
 
-from .weights import DFlyWeights
+from .weights import DFlyWeights, hadamard_32
 
 
 class PreparedDFlyBlock:
@@ -72,6 +72,7 @@ class PreparedDFlyBlock:
         self.local_heads = self.sinks.shape[0]
         self.q_rank = config.q_lora_rank
         self.gate_dim = self.local_heads * self.vd
+        self.h32_fp16 = persistent_copy(hadamard_32(device=self.qkvg_proj.device, dtype=torch.float16))
 
         self.post_attention_layernorm = layer["post_attention_layernorm"]
         self.mlp_gu = layer["mlp_gu"]
@@ -123,10 +124,12 @@ class PreparedDFlyBlock:
         q_lat = torch.bmm(q_nope_ht, self.w_uk).transpose(0, 1)
         gate = qkvg[:, o3:o4]
 
-        ckv_pages, kpe_pages, _, _ = self.pool.indexed_planes(self.target_layer_idx)
+        b_ckv_rot = torch.matmul(b_ckv.view(-1, self.kv_rank // 32, 32), self.h32_fp16).view(-1, self.kv_rank)
+        ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages, _ = self.pool.indexed_planes(self.target_layer_idx)
         o_lat = dfly_paged_mla_flash_attn(
-            q_lat, q_pe, b_ckv, b_kpe, ckv_pages, kpe_pages, self.sinks,
-            page_tables, snap, starts, active, self.sm_scale, width,
+            q_lat, q_pe, b_ckv_rot, b_kpe,
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+            self.sinks, page_tables, snap, starts, active, self.sm_scale, width,
         )
         o_unfolded_ht = torch.bmm(o_lat.transpose(0, 1), self.w_uv)
         o_gated = gate_mul_ht_fp16(o_unfolded_ht, gate)

@@ -16,9 +16,9 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from .bootstrap import Hy4FlashParameters
 
-# ~2.16 MiB per 128-token indexed page, ~20 MiB per continuation row, ~4 GiB graph overhead
+# ~0.99 MiB per 128-token Q8-H32/INT8 indexed page, ~20 MiB per continuation row, ~4 GiB graph overhead
 _HY4_RANKS = {
-    2: RankCosts(2_260_992, 20_971_520, 4 << 30),
+    2: RankCosts(1_038_336, 20_971_520, 4 << 30),
 }
 
 

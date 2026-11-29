@@ -13,12 +13,15 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_copy
 
 from .config import ModelConfig, PAGE_TOKENS
+from .pool import IDX_TAIL_SLOTS
+from .weights import hadamard_32
 from .triton_ops import (
     expand_cand_pos,
     gate_mul_fp16,
     gate_mul_ht_fp16,
     indexed_write_kpool,
-    indexed_write_planes,
+    indexed_idx_tail_members_and_update,
+    indexed_write_planes_q8,
     paged_dsa_mla_flash_attn,
     paged_indexer_scores,
     q_split_rope_transpose_fp16,
@@ -113,6 +116,7 @@ class PreparedAttention:
             self.ix_kg = layer["ix_kg"]
             self.ix_ape = layer["ix_ape"]
             self.ix_k_norm = layer["ix_k_norm"]
+            self.h32_fp32 = persistent_copy(hadamard_32(device=device, dtype=torch.float32))
 
         # Buffers populated during forward when mode == "verify" or capture_snap == True
         self.last_snap: torch.Tensor | None = None
@@ -208,7 +212,8 @@ class PreparedAttention:
 
     def _attend_indexed(self, q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, sm=None) -> torch.Tensor:
         ext = _ext()
-        ckv_pages, kpe_pages, kidx_pages, kpool_pages = self.pool.indexed_planes(self.layer_idx)
+        ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages, kpool_pages = self.pool.indexed_planes(self.layer_idx)
+        idx_tail = self.pool.idx_tail(self.layer_idx)
         r = self.index_ratio
         gpp = PAGE_TOKENS // r
         t_len = q_lat.shape[0]
@@ -216,29 +221,39 @@ class PreparedAttention:
         max_pages = tok_bt.shape[1]
         if sm is not None:
             pos, live, live_i8, safe_pos = sm.pos, sm.live, sm.live_i8, sm.safe_pos
-            valid_page, safe_page, g_in_page = sm.valid_page, sm.safe_page, sm.g_in_page
-            member_flat, g_start_pos, own_g = sm.member_flat, sm.g_start_pos, sm.own_g
+            safe_row, idx_write_live_i8 = sm.safe_row, sm.idx_write_live_i8
+            valid_kpool, safe_page, g_in_page = sm.valid_kpool, sm.safe_page, sm.g_in_page
+            g_start_pos, own_g = sm.g_start_pos, sm.own_g
         else:
             pos = metadata.positions.to(torch.int64)
             live = pos >= 0
             live_i8 = live.to(torch.int8)
             safe_pos = torch.where(live, pos, 0)
+            req_idx = metadata.requests.to(torch.int64)
+            req_state = metadata.state_rows.to(torch.int64).index_select(0, req_idx)
+            safe_row = torch.where(live, req_state, 0)
+            req_end = metadata.starts.to(torch.int64).index_select(0, req_idx) + metadata.lengths.to(torch.int64).index_select(0, req_idx)
+            idx_write_live_i8 = (live & (pos >= (req_end - IDX_TAIL_SLOTS))).to(torch.int8)
             p_idx = (safe_pos // PAGE_TOKENS).clamp(0, max_pages - 1)
             phys_page = tok_bt.gather(1, p_idx.view(-1, 1)).squeeze(1).to(torch.int64)
             valid_page = live & (phys_page >= 0)
+            valid_kpool = valid_page & ((safe_pos % r) == (r - 1))
             safe_page = torch.where(valid_page, phys_page, 0)
             off_in_page = torch.where(valid_page, safe_pos % PAGE_TOKENS, 0)
             g_in_page = off_in_page // r
-            ar4 = torch.arange(r, device=pos.device, dtype=torch.int64).view(1, r)
-            member_flat = (safe_page.view(-1, 1) * PAGE_TOKENS + (g_in_page * r).view(-1, 1) + ar4).reshape(-1)
             g_start_pos = (safe_pos // r) * r
             own_g = safe_pos // r
 
-        indexed_write_planes(ckv_pages, kpe_pages, kidx_pages, ckv, k_pe, tk, tok_bt, safe_pos, live)
+        indexed_write_planes_q8(
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+            ckv, k_pe, self.h32_fp32, tok_bt, safe_pos, live, live_i8=live_i8,
+        )
 
-        members = kidx_pages.view(-1, self.index_head_dim).index_select(0, member_flat).view(t_len, r, self.index_head_dim)
+        members = indexed_idx_tail_members_and_update(
+            idx_tail, tk, safe_row, safe_pos, live_i8, idx_write_live_i8, r,
+        )
         pooled = self._group_keys(members, g_start_pos)
-        indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_page)
+        indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_kpool)
 
         qi = F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
         qi = rope_tail_fp16(qi, safe_pos, self.inv_freq, self.rope)
@@ -264,7 +279,9 @@ class PreparedAttention:
                 self.last_snap = cand_pos[:, : self.index_candidate_topk]
 
         return paged_dsa_mla_flash_attn(
-            q_lat, q_pe, ckv_pages, kpe_pages, self.sinks, tok_bt, cand_pos, live, self.sm_scale, live_i8=live_i8,
+            q_lat, q_pe,
+            ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+            self.sinks, tok_bt, cand_pos, live, self.sm_scale, live_i8=live_i8,
         )
 
     def __call__(self, x: torch.Tensor, metadata, step_meta=None, *, apply_post_norm: bool = True) -> torch.Tensor:
