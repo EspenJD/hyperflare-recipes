@@ -25,6 +25,7 @@ def build_ngram_windows(
     *,
     mode: str,
     pad_id: int,
+    verify_width: int = 1,
 ) -> torch.Tensor:
     """Return (T, 3) int64 [tok[t], tok[t-1], tok[t-2]] on GPU without host sync."""
     device = token_ids.device
@@ -33,11 +34,27 @@ def build_ngram_windows(
     prev = engram_history.index_select(0, metadata.state_rows.to(torch.int64))  # (rows, 2): [prev_2, prev_1]
 
     if mode == "decode":
-        # One token per request row
-        pos = metadata.positions  # (B,)
+        pos = metadata.positions
         p1 = torch.where(pos >= 1, prev[:, 1], pad_id)
         p2 = torch.where(pos >= 2, prev[:, 0], pad_id)
         return torch.stack((ids, p1, p2), dim=1)
+
+    if mode == "verify":
+        # Packed variable-length verification batch using metadata.query_start_loc
+        t_idx = torch.arange(t_len, device=device, dtype=torch.int64)
+        req = metadata.requests.to(torch.int64)
+        beg = metadata.query_start_loc.to(torch.int64).index_select(0, req)
+        col = t_idx - beg
+        p_req = prev.index_select(0, req)  # (T, 2): [prev_2, prev_1]
+        t0 = ids
+        t1_chunk = ids.index_select(0, (t_idx - 1).clamp_min(0))
+        t2_chunk = ids.index_select(0, (t_idx - 2).clamp_min(0))
+        t1 = torch.where(col >= 1, t1_chunk, p_req[:, 1])
+        t2 = torch.where(col >= 2, t2_chunk, torch.where(col == 1, p_req[:, 1], p_req[:, 0]))
+        pos = metadata.positions
+        t1 = torch.where(pos >= 1, t1, pad_id)
+        t2 = torch.where(pos >= 2, t2, pad_id)
+        return torch.stack((t0, t1, t2), dim=1)
 
     # Prefill (rows == 1, packed chunk of length T starting at starts[0])
     # prev[0] holds [tok[p0-2], tok[p0-1]] from prior chunks (or pad_id before doc start)
@@ -197,3 +214,30 @@ class PreparedEngram:
         own = ~(ngram_ids[:, 0:1] == self.masked_ids.view(1, -1)).any(dim=1)  # (T,) bool
         delta = delta.masked_fill(~own.view(t_len, 1, 1), 0.0)
         return streams + delta.to(streams.dtype)
+
+
+def commit_engram_history_speculative(
+    candidates: torch.Tensor,
+    emitted_count: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    engram_history: torch.Tensor,
+    *,
+    pad_id: int,
+) -> None:
+    """Commit last 2 accepted tokens per request after speculative verification."""
+    B, W = candidates.shape
+    dev = candidates.device
+    sr = state_rows.to(torch.int64)
+    prev = engram_history.index_select(0, sr)  # (B, 2)
+    h_m1 = torch.where(starts >= 1, prev[:, 1], pad_id).view(B, 1)
+    h_m2 = torch.where(starts >= 2, prev[:, 0], pad_id).view(B, 1)
+    padded = torch.cat((h_m2, h_m1, candidates.to(torch.int64)), dim=1)  # (B, W + 2)
+    cnt = emitted_count.to(torch.int64).clamp(0, W)
+    idx0 = cnt.view(B, 1)
+    idx1 = (cnt + 1).view(B, 1)
+    new_pair = torch.cat((padded.gather(1, idx0), padded.gather(1, idx1)), dim=1)
+    live = emitted_count > 0
+    safe_r = torch.where(live, sr, 0)
+    cur = engram_history.index_select(0, safe_r)
+    engram_history.index_copy_(0, safe_r, torch.where(live.view(B, 1), new_pair, cur))

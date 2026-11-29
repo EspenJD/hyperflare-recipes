@@ -40,6 +40,11 @@ def continuation_layout(config: ModelConfig) -> StateLayout:
         ("consumed_tokens", (1,), torch.int64),
         ("engram_history", (config.engram_max_ngram - 1,), torch.int64),
     ))
+    if config.has_dfly:
+        regions.extend((
+            ("dfly_snaps", (config.dfly_num_layers, config.index_candidate_topk), torch.int32),
+            ("dfly_valid", (1,), torch.int32),
+        ))
     return StateLayout.from_specs(regions)
 
 
@@ -93,3 +98,11 @@ class ContinuationPool(PagedStateStorage):
     @property
     def engram_history(self) -> torch.Tensor:
         return self.reserved_region("engram_history")
+
+    @property
+    def dfly_snaps(self) -> torch.Tensor:
+        return self.reserved_region("dfly_snaps")
+
+    @property
+    def dfly_valid(self) -> torch.Tensor:
+        return self.reserved_region("dfly_valid")

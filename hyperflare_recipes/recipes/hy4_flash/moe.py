@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dense L0 MLP and EXL3 Q1 MoE (SM120a exl3_moe_coop + DS3 router + TP2 all-reduce)."""
+"""Dense L0 MLP and EXL3 Q1 MoE (SM120a exl3_moe_coop decode + grouped exl3_moe prefill)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from ignition.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_zeros
 
 from .config import ModelConfig
+from .triton_ops import rms_norm_fp16, rms_norm_fp32
 from .weights import EXL3ExpertsWeight
 
 _EXL3_EXT_PATH = "/work/exl3_ext_venv"
-_MOE_TILE = 32  # Fixed tile width for exl3_moe_coop so prefill chunks share tiny scratch
+_MOE_TILE = 32  # Decode/small-batch threshold for exl3_moe_coop (32 * 12 = 384 <= 512 MAX_SLOTS)
 
 
 def _ext():
@@ -25,21 +26,26 @@ def _ext():
 
 
 def rms_norm_fp32_out(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Exact RMSNorm: FP32 variance, BF16 weight -> FP32 output."""
-    xf = x.float()
-    y = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
-    return y * weight.float()
+    return rms_norm_fp32(x, weight, eps)
 
 
 def rms_norm_fp16_out(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Exact RMSNorm: FP32 variance, BF16 weight -> FP16 output."""
-    return rms_norm_fp32_out(x, weight, eps).to(torch.float16)
+    return rms_norm_fp16(x, weight, eps)
 
 
 class EXL3CoopScratch:
-    """Reusable per-rank scratch buffers for SM120a exl3_moe_coop (zeroed ctr persists)."""
+    """Reusable per-rank scratch buffers for SM120a exl3_moe_coop + grouped exl3_moe prefill."""
 
-    def __init__(self, max_bsz: int, topk: int, hi: int, local_inter: int, device: torch.device):
+    def __init__(
+        self,
+        max_bsz: int,
+        topk: int,
+        hi: int,
+        local_inter: int,
+        device: torch.device,
+        *,
+        prefill_max_tokens: int = 512,
+    ):
         self.max_bsz = max_bsz
         self.topk = topk
         slots = max_bsz * topk
@@ -57,9 +63,32 @@ class EXL3CoopScratch:
             + slots
             + 2 * slots
         )
-        # Must stay zero between launches (exl3_moe_coop resets every counter on last consumer)
+        # Self-resetting counter buffer (zeroed once; every launch resets to 0 on exit)
         self.ctr = persistent_zeros((ctr_len,), dtype=torch.int32, device=device)
         self.out = persistent_zeros((max_bsz, hi), dtype=torch.float32, device=device)
+
+        # Grouped prefill scratch (CoreStorage-owned, zero host sync inside CUDA graphs!)
+        ext = _ext()
+        self.prefill_max_tokens = prefill_max_tokens
+        if prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
+            max_c = min(int(ext.exl3_moe_max_concurrency(device.index)), 16)
+            self.pf_temp_g = persistent_zeros((max_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
+            self.pf_temp_u = persistent_zeros((max_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
+            self.pf_inter_g = persistent_zeros((max_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+            self.pf_inter_u = persistent_zeros((max_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+            self.pf_out_scratch = persistent_zeros((prefill_max_tokens * topk, hi), dtype=torch.float32, device=device)
+            self.pf_locks = persistent_zeros((int(ext.exl3_moe_locks_ints()),), dtype=torch.int32, device=device)
+            self.has_grouped_prefill = True
+        else:
+            self.pf_temp_g = self.pf_temp_u = self.pf_inter_g = self.pf_inter_u = None
+            self.pf_out_scratch = self.pf_locks = None
+            self.has_grouped_prefill = False
+
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        out = [self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out]
+        if self.has_grouped_prefill:
+            out.extend([self.pf_temp_g, self.pf_temp_u, self.pf_inter_g, self.pf_inter_u, self.pf_out_scratch, self.pf_locks])
+        return out
 
 
 class PreparedDenseMLP:
@@ -94,18 +123,19 @@ class PreparedDenseMLP:
             self.reduce = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (T, 3072) FP16
         g = F.linear(x, self.gate)
         u = F.linear(x, self.up)
         act = F.silu(g.float()).to(torch.float16) * u
-        y = F.linear(act, self.down)  # (T, 3072) FP16
+        partial = F.linear(act, self.down)
         if self.sharded:
-            y = self.reduce(y.to(torch.bfloat16))
-        return rms_norm_fp32_out(y, self.post_norm, self.eps)
+            combined = self.reduce(partial.to(torch.bfloat16))
+        else:
+            combined = partial
+        return rms_norm_fp32(combined, self.post_norm, self.eps)
 
 
 class PreparedEXL3MoE:
-    """Layers 1..41 latent EXL3 MoE (SM120a exl3_moe_coop + shared expert + TP2 reduce + combine norm)."""
+    """EXL3 Q1 MoE (SM120a exl3_moe_coop for decode/verify + grouped exl3_moe for prefill)."""
 
     def __init__(
         self,
@@ -119,22 +149,22 @@ class PreparedEXL3MoE:
         session=None,
         name: str,
     ):
-        self.experts: EXL3ExpertsWeight = layer["experts"]
-        self.router_w = layer["router_w"]
-        self.router_w_t = layer["router_w_t"]
-        self.router_bias = layer["router_bias"]
-        self.latent_in = layer["latent_in"]
-        self.latent_out = layer["latent_out"]
-        self.sh_gate = layer["sh_gate"]
-        self.sh_up = layer["sh_up"]
-        self.sh_down = layer["sh_down"]
-        self.post_norm = layer["mlp_post_norm"]
         self.config = config
+        self.coop = coop_scratch
         self.eps = config.rms_norm_eps
         self.topk = config.num_experts_per_tok
         self.scale = config.routed_scaling_factor
         self.act_limit = config.swiglu_limit
-        self.coop = coop_scratch
+        self.router_w = layer["router_w"]
+        self.router_bias = layer["router_bias"]
+        self.sh_gate = layer["sh_gate"]
+        self.sh_up = layer["sh_up"]
+        self.sh_down = layer["sh_down"]
+        self.latent_in = layer["latent_in"]
+        self.latent_out = layer["latent_out"]
+        self.post_norm = layer["mlp_post_norm"]
+        self.experts: EXL3ExpertsWeight = layer["experts"]
+
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
             device = self.router_w.device
@@ -158,31 +188,93 @@ class PreparedEXL3MoE:
             logits = F.linear(x, self.router_w).float()
         sel = torch.empty((t_len, self.topk), dtype=torch.int64, device=x.device)
         rw = torch.empty((t_len, self.topk), dtype=torch.float16, device=x.device)
-        # act_fn=1 = sigmoid (DS3 routing: sigmoid + e_score_correction_bias + norm_topk_prob * scale)
         ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
         return sel, rw
 
+    def _run_grouped_prefill(self, lat_in: torch.Tensor, sel: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
+        """Zero-host-sync grouped EXL3 MoE prefill (1 pass over weights instead of 16 tiled passes)."""
+        ext = _ext()
+        cs = self.coop
+        ex = self.experts
+        t_len = lat_in.shape[0]
+        ne = self.config.num_experts
+        a_total = t_len * self.topk
+        dev = lat_in.device
+
+        flat_e = sel.reshape(-1)
+        order = torch.argsort(flat_e)
+        inv_order = torch.empty_like(order).scatter_(0, order, torch.arange(a_total, device=dev, dtype=torch.int64))
+        expert_count = torch.zeros((ne + 1,), dtype=torch.int64, device=dev)
+        expert_count.scatter_add_(0, flat_e, torch.ones((a_total,), dtype=torch.int64, device=dev))
+        expert_start = torch.cumsum(expert_count, dim=0) - expert_count
+        slot_kind = (expert_count > 0).to(torch.int64)
+        token_sorted = order // self.topk
+        weight_sorted = rw.reshape(-1).index_select(0, order)
+
+        out_f32 = torch.zeros((t_len, ex.in_features), dtype=torch.float32, device=dev)
+        out_scratch = cs.pf_out_scratch[:a_total]
+        kf = float(ex.K)
+
+        # Tiered row tiles (m16 for <=20, m32 for 21..48, m64 for 49..T) — empty tiers skip in ~1 us
+        tiers = ((1, 20, 16), (21, 48, 32), (49, t_len, 64)) if t_len >= 64 else ((1, t_len, 16),)
+        for lo, hi, mt in tiers:
+            if lo > t_len:
+                continue
+            ext.exl3_moe(
+                lat_in,
+                out_f32,
+                expert_count,
+                token_sorted,
+                weight_sorted,
+                cs.pf_temp_g,
+                cs.pf_temp_u,
+                cs.pf_inter_g,
+                cs.pf_inter_u,
+                0,  # MOE_ACT_SILU
+                kf, kf, kf,
+                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                False, True, False, True, False, True,
+                self.act_limit,
+                -1,  # num_active unknown -> max co-resident groups
+                out_scratch,
+                expert_start,
+                lo,
+                min(hi, t_len),
+                mt,
+                cs.pf_locks,
+            )
+
+        ext.exl3_moe_gather(
+            out_f32,
+            out_scratch,
+            flat_e,
+            inv_order,
+            expert_start[:ne],
+            expert_start[:ne],
+            slot_kind[:ne],
+            weight_sorted,
+        )
+        return out_f32.to(torch.float16)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (T, 3072) FP16
         ext = _ext()
         t_len = x.shape[0]
         sel, rw = self._route(x)
 
-        # Shared expert (TP2 channel-sharded 768/768)
         sg = F.linear(x, self.sh_gate)
         su = F.linear(x, self.sh_up)
         s_act = F.silu(sg.float()).to(torch.float16) * su
-        sh_out = F.linear(s_act, self.sh_down)  # (T, 3072) FP16
+        sh_out = F.linear(s_act, self.sh_down)
 
-        # Latent in (3072 -> 1536)
-        lat_in = F.linear(x, self.latent_in)  # (T, 1536) FP16
+        lat_in = F.linear(x, self.latent_in)
 
-        # Routed EXL3 experts via SM120a exl3_moe_coop (channel-sharded 768/768, tiled <= 32 tokens)
         ex = self.experts
         cs = self.coop
         kf = float(ex.K)
         if t_len <= cs.max_bsz:
-            lat_out_f32 = cs.out[:t_len]
+            # Always pass full fixed-height cs.out so exl3_moe_coop keeps constant ctr_b/runs/rdy/seen offsets!
             ext.exl3_moe_coop(
                 lat_in, sel, rw,
                 -1, -1, ex.in_features,
@@ -191,19 +283,20 @@ class PreparedEXL3MoE:
                 ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
                 None, None, None,
                 kf, kf, kf,
-                False, True,          # mcg=False, mul1=True (cb=2)
+                False, True,
                 0, self.act_limit, True,
                 cs.had_g, cs.had_u, cs.gu_g, cs.gu_u, cs.act_out, cs.d_out, cs.ctr,
-                lat_out_f32,
+                cs.out,
                 None, None,
             )
-            routed_lat = lat_out_f32.to(torch.float16)
+            routed_lat = cs.out[:t_len].to(torch.float16)
+        elif cs.has_grouped_prefill and t_len <= cs.prefill_max_tokens:
+            routed_lat = self._run_grouped_prefill(lat_in, sel, rw)
         else:
             chunks = []
             for start in range(0, t_len, cs.max_bsz):
                 end = min(t_len, start + cs.max_bsz)
                 n = end - start
-                out_slice = cs.out[:n]
                 ext.exl3_moe_coop(
                     lat_in[start:end].contiguous(),
                     sel[start:end].contiguous(),
@@ -217,16 +310,15 @@ class PreparedEXL3MoE:
                     False, True,
                     0, self.act_limit, True,
                     cs.had_g, cs.had_u, cs.gu_g, cs.gu_u, cs.act_out, cs.d_out, cs.ctr,
-                    out_slice,
+                    cs.out,
                     None, None,
                 )
-                chunks.append(out_slice.to(torch.float16).clone())
+                chunks.append(cs.out[:n].to(torch.float16).clone())
             routed_lat = torch.cat(chunks, dim=0)
 
-        # Latent out (1536 -> 3072) + shared expert partial -> single TP2 all-reduce!
-        partial = F.linear(routed_lat, self.latent_out) + sh_out  # (T, 3072) FP16
+        partial = F.linear(routed_lat, self.latent_out) + sh_out
         if self.sharded:
             combined = self.reduce(partial.to(torch.bfloat16))
         else:
             combined = partial
-        return rms_norm_fp32_out(combined, self.post_norm, self.eps)
+        return rms_norm_fp32(combined, self.post_norm, self.eps)

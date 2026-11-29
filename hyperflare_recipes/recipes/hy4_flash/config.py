@@ -61,6 +61,10 @@ class ModelConfig:
     engram_seed: int
     engram_head_vocab_sizes: dict[int, tuple[int, ...]]
     max_position_embeddings: int
+    dfly_num_layers: int = 0
+    dfly_target_layers: tuple[int, ...] = ()
+    dfly_mask_token_id: int = 120009
+    dfly_intermediate_size: int = 9216
 
     @classmethod
     def load(cls, snapshot: str | Path) -> "ModelConfig":
@@ -124,6 +128,10 @@ class ModelConfig:
             engram_seed=int(t.get("engram_seed", 0)),
             engram_head_vocab_sizes=hvs,
             max_position_embeddings=int(t.get("max_position_embeddings", 1048576)),
+            dfly_num_layers=int(raw.get("dfly_num_hidden_layers", 0)),
+            dfly_target_layers=tuple(int(x) for x in raw.get("dfly_target_kv_layers", ())),
+            dfly_mask_token_id=int(raw.get("dfly_mask_token_id", 120009)),
+            dfly_intermediate_size=9216,
         )
 
     @property
@@ -190,3 +198,13 @@ class ModelConfig:
             offsets.append(acc)
             acc += s
         return tuple(offsets)
+
+    @property
+    def has_dfly(self) -> bool:
+        return self.dfly_num_layers > 0 and len(self.dfly_target_layers) == self.dfly_num_layers
+
+    def dfly_head_range(self, shard: TensorParallelShard) -> tuple[int, int]:
+        return shard.partition(self.indexed_num_heads)
+
+    def dfly_intermediate_range(self, shard: TensorParallelShard) -> tuple[int, int]:
+        return shard.partition(self.dfly_intermediate_size, alignment=128)

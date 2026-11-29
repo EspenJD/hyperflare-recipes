@@ -11,6 +11,7 @@ from ignition.declaration import (
     SamplingDefaults,
     SamplingRange,
 )
+from ignition.parameters import SpeculationParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from .bootstrap import Hy4FlashParameters
@@ -99,6 +100,7 @@ RECIPE = Recipe(
             architecture="HYV4FlashForConditionalGeneration",
             stored_bytes=186_180_000_000,
             device_bytes=86_000_000_000,
+            draft_bytes=1_700_000_000,
             ranks=_HY4_RANKS,
             plain_ranks=_HY4_RANKS,
         ),
@@ -107,5 +109,10 @@ RECIPE = Recipe(
     page_tokens=128,
     ranks=_HY4_RANKS,
     plain_ranks=_HY4_RANKS,
-    parameters=Hy4FlashParameters(max_concurrency=4, max_concurrency_limit=16, prefill_chunk=512),
+    parameters=Hy4FlashParameters(
+        max_concurrency=4,
+        max_concurrency_limit=16,
+        prefill_chunk=512,
+        speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=5, token_capacity=24),
+    ),
 )

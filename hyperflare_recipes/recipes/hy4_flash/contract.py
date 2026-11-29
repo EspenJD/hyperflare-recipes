@@ -31,7 +31,7 @@ FRONTEND = dict(
 )
 
 
-def prepare(signatures, buffers, pool, *, config: ModelConfig):
+def prepare(signatures, buffers, pool, *, config: ModelConfig, drafting: bool = False):
     regions = []
     for name, tensor in pool.pages.items():
         tokens_per_record = config.index_ratio if name.endswith(".k_pool") else 1
@@ -46,12 +46,22 @@ def prepare(signatures, buffers, pool, *, config: ModelConfig):
         )
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
+    consumed = pool.layout.region("consumed_tokens")
+    cursor = (
+        dict(
+            state=c.state_view("state_pool", pool.layout.row_bytes, offset=consumed.offset, nbytes=consumed.nbytes),
+            lag_tokens=0,
+        )
+        if drafting
+        else None
+    )
     pending = c.state_view("request_pending_token", 8)
     graphs = c.graph_contracts(
         signatures,
         inputs,
         continuation=continuation,
         pending=pending,
+        cursor=cursor,
     )
     return c.model_contract(
         vocabulary=config.vocab_size,

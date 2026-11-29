@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare a single- or multi-rank Hy4-flash EXL3 Q1 graph catalog for pure-Rust Helios."""
+"""Prepare a single- or multi-rank Hy4-flash EXL3 Q1 (+ DFly2) graph catalog for pure-Rust Helios."""
 
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -15,10 +15,14 @@ from ignition.components.capacity import (
     batch_capacities,
     prefill_capacities,
     request_capacity,
+    serving_modes,
+    speculative_shapes,
+    speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -34,10 +38,9 @@ from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
-from ignition.progress import phase
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.parameters import RecipeParameters
+from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -50,6 +53,7 @@ from .contract import prepare as prepare_contract
 from .decoder import Hy4Resume, PreparedDecoder, Scratch
 from .moe import EXL3CoopScratch, _MOE_TILE
 from .pool import ContinuationPool, continuation_layout, page_bytes
+from .speculative import PreparedHy4SpeculativeRound, SpeculativeOwner
 from .weights import ModelWeights
 
 
@@ -96,6 +100,24 @@ class PreparationConfig(BasePreparationConfig):
     compile_decoder: bool = False
     host_engram_layers: tuple[int, ...] = (31,)
 
+    @property
+    def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if self.speculation is None:
+            return ()
+        return speculative_shapes(
+            self.max_active,
+            self.speculative_widths,
+            self.speculative_token_capacity,
+        )
+
+    @property
+    def decode_tokens(self) -> int:
+        return max([request_capacity(self.max_active), *(b * w for b, w in self.speculative_shapes)])
+
+    @property
+    def completion_token_capacity(self) -> int:
+        return max((w for _, w in self.speculative_shapes), default=1)
+
     def __post_init__(self):
         if not isinstance(self.parameters, Hy4FlashParameters):
             raise TypeError("Hy4-flash PreparationConfig requires Hy4FlashParameters")
@@ -103,6 +125,15 @@ class PreparationConfig(BasePreparationConfig):
             if not isinstance(self.devices, tuple) or len(self.devices) not in (1, 2):
                 raise ValueError("Hy4-flash EXL3 Q1 supports TP1 or TP2")
         request_capacity(self.max_active)
+        if self.speculation is not None:
+            if not self.speculative_widths or max(self.speculative_widths) > 6:
+                raise ValueError("Hy4-flash DFly2 supports at most 5 draft tokens (width 6)")
+            if (
+                self.speculative_fixed_width is not None
+                and self.speculative_fixed_width not in self.speculative_widths
+            ):
+                raise ValueError("fixed verification width must belong to the captured widths")
+            _ = self.speculative_shapes
         if not PAGE_TOKENS <= self.context <= 262144 or self.context % PAGE_TOKENS:
             raise ValueError("Hy4-flash context must be 128-aligned in [128, 262144]")
         if not 128 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 128:
@@ -126,6 +157,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         manifest = inspect_indexed_checkpoint(snapshot)
         model_cfg = ModelConfig.load(snapshot)
 
+    drafting = (config.speculation is not None) and model_cfg.has_dfly
+
     transient = contextlib.ExitStack()
     if core_storage is not None:
         transient.enter_context(core_storage.transient())
@@ -138,6 +171,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             core_storage=core_storage,
             host_engram_layers=config.host_engram_layers,
             progress=stage,
+            load_dfly=drafting,
         )
 
     effective_context = config.context
@@ -145,7 +179,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     snapshots = max(1, config.snapshot_budget_bytes // layout.row_bytes)
     slots = request_capacity(config.max_active)
     blocks = effective_context // PAGE_TOKENS
-    tokens = max(config.prefill_chunk_size, slots)
+    decode_tokens = config.decode_tokens
+    tokens = max(config.prefill_chunk_size, decode_tokens)
     state_rows = slots + snapshots
     prep_pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
     pages = max(prep_pages, config.minimum_pages)
@@ -172,16 +207,17 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate(
-            (2, slots, VECTOR_TOKENS_FIELD + 1), device=device
+            (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device
         )
 
         i0, i1 = model_cfg.moe_intermediate_range(shard)
         coop_scratch = EXL3CoopScratch(
-            max_bsz=max(_MOE_TILE, slots),
+            max_bsz=max(_MOE_TILE, decode_tokens),
             topk=model_cfg.num_experts_per_tok,
             hi=model_cfg.routed_hidden,
             local_inter=i1 - i0,
             device=device,
+            prefill_max_tokens=config.prefill_chunk_size,
         )
 
         coordinator = CollectivePreparation(group) if group is not None else None
@@ -203,7 +239,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=slots,
+                max_rows=decode_tokens,
                 columns=local_vocab * shard.world_size * 2,
                 ipc=ipc,
             )
@@ -222,7 +258,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "config": model_cfg.text,
                     "headers": [s.header_sha256 for s in manifest.shards],
                     "world_size": shard.world_size,
-                    "contract": "hy4_flash.exl3.v1",
+                    "dfly": drafting,
+                    "contract": "hy4_flash.exl3.v2",
                 },
                 sort_keys=True,
             ).encode()
@@ -262,94 +299,138 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             submission_sequence=sequence,
             **completion.buffers(),
         )
+        spec_owner = None
+        if drafting:
+            spec_owner = SpeculativeOwner(
+                weights=weights,
+                pool=pool,
+                coop_scratch=coop_scratch,
+                requests=requests,
+                inputs=inputs,
+                completion=completion,
+                frame=frame,
+                sequence=sequence,
+                blocks=blocks,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_collective,
+                engram_gather_runtime=engram_collective,
+                coordinator=coordinator,
+                session=session,
+            )
 
     forwards, signatures = {}, {}
     prefill_sizes = prefill_capacities(config.prefill_chunk_size)
     batch_sizes = batch_capacities(config.max_active)
-    total_graphs = len(prefill_sizes) + 5 * len(batch_sizes)
+    modes = serving_modes(drafting, config.mtp_only)
+    spec_shapes = config.speculative_shapes if drafting else ()
+    total_graphs = (
+        len(modes) * (len(prefill_sizes) + 4 * len(batch_sizes))
+        + (len(batch_sizes) if False in modes else 0)
+        + len(spec_shapes)
+    )
 
     with phase(progress, "Construct graph catalog", total=total_graphs) as stage:
-        def add(name, forward, kind, rows, tokens_count, fields):
+        def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False):
             forwards[name] = forward
-            signatures[name] = GraphSignature(kind, rows, tokens_count, tuple(fields), speculation_enabled=False)
+            signatures[name] = GraphSignature(kind, rows, tokens_count, tuple(fields), speculation_enabled=enabled)
             stage.update(advance=1)
 
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-        for kind, mode, sizes in (("prefill", "prefill", prefill_sizes), ("decode", "decode", tuple(reversed(batch_sizes)))):
-            for capacity in sizes:
-                rows = 1 if mode == "prefill" else capacity
-                name = f"{kind}{capacity}"
-                m = Metadata.allocate(capacity, rows, blocks, device)
-                scratch = Scratch.allocate(capacity, rows, model_cfg, shard=shard, device=device)
-                decoder = PreparedDecoder(
-                    weights,
-                    scratch,
-                    m,
-                    pool,
-                    coop_scratch,
-                    mode=mode,
-                    runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
-                    vocabulary_runtime=vocabulary_collective,
-                    engram_gather_runtime=engram_collective,
-                    coordinator=coordinator,
-                    session=session,
-                    name=name,
-                )
-                batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
-                forward = PreparedGeneration(
-                    decoder,
-                    batch,
-                    completion,
-                    frame,
-                    sequence,
-                    runtime=collective,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.generation",
-                    workspace=arena,
-                )
-                add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs)
+        for enabled in modes:
+            mode_weights = weights if enabled else replace(weights, dfly=None)
+            suffix = "-no-mtp" if drafting and not enabled else ""
+            snap_layers = model_cfg.dfly_target_layers if enabled else ()
+            mode_groups = (
+                (("prefill", "prefill", prefill_sizes),)
+                if enabled
+                else (("prefill", "prefill", prefill_sizes), ("decode", "decode", tuple(reversed(batch_sizes))))
+            )
+            for kind, mode, sizes in mode_groups:
+                for capacity in sizes:
+                    rows = 1 if mode == "prefill" else capacity
+                    name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
+                    m = Metadata.allocate(capacity, rows, blocks, device)
+                    scratch = Scratch.allocate(capacity, rows, model_cfg, shard=shard, device=device)
+                    decoder = PreparedDecoder(
+                        mode_weights,
+                        scratch,
+                        m,
+                        pool,
+                        coop_scratch,
+                        mode=mode,
+                        snap_layers=snap_layers,
+                        runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                        vocabulary_runtime=vocabulary_collective,
+                        engram_gather_runtime=engram_collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=name,
+                    )
+                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
+                    forward = PreparedGeneration(
+                        decoder,
+                        batch,
+                        completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.generation",
+                        workspace=arena,
+                    )
+                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs, enabled=enabled)
+
+        if spec_owner is not None:
+            for batch, width in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                name = f"speculative{batch}x{width}"
+                forward = PreparedHy4SpeculativeRound(spec_owner, batch, width, name)
+                forward.prepare()
+                add(name, forward, "speculative", batch, width, forward_inputs, enabled=True)
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        for capacity in reversed(batch_sizes):
-            name = f"resume{capacity}"
-            forward = Hy4Resume(
-                weights,
-                requests,
-                pool,
-                inputs,
-                completion,
-                frame,
-                sequence,
-                rows=capacity,
-                runtime=collective,
-                vocabulary_runtime=vocabulary_collective,
-                coordinator=coordinator,
-                session=session,
-                name=name,
-            )
-            add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"))
-            for mode in ("init", "restore", "snapshot"):
-                mname = f"{mode}{capacity}"
-                mforward = PreparedMaintenance(
-                    mode,
+        for enabled in modes:
+            mode_weights = weights if enabled else replace(weights, dfly=None)
+            suffix = "-no-mtp" if drafting and not enabled else ""
+            for capacity in reversed(batch_sizes):
+                name = f"resume{capacity}" + suffix
+                forward = Hy4Resume(
+                    mode_weights,
                     requests,
                     pool,
-                    commands,
                     inputs,
                     completion,
                     frame,
                     sequence,
+                    rows=capacity,
                     runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
-                    name=mname,
-                    capacity=capacity,
-                    admission_buffers=admission,
-                    draft_state=False,
+                    name=name,
                 )
-                fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
-                add(mname, mforward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()))
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                for mode in ("init", "restore", "snapshot"):
+                    mname = f"{mode}{capacity}" + suffix
+                    mforward = PreparedMaintenance(
+                        mode,
+                        requests,
+                        pool,
+                        commands,
+                        inputs,
+                        completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=mname,
+                        capacity=capacity,
+                        admission_buffers=admission,
+                        draft_state=enabled,
+                    )
+                    fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                    add(mname, mforward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
 
     with phase(progress, "Prepare and tune kernels") as stage, transient:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
@@ -385,6 +466,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     session.freeze()
     pool.clear_for_preparation()
     coop_scratch.ctr.zero_()
+    if coop_scratch.pf_locks is not None:
+        coop_scratch.pf_locks.zero_()
     torch.cuda.synchronize(device)
     release_unused()
     if group is not None:
@@ -410,8 +493,16 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids),
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
-        model_contract=prepare_contract(signatures, buffers, pool, config=model_cfg),
+        model_contract=prepare_contract(signatures, buffers, pool, config=model_cfg, drafting=drafting),
     )
+    if drafting:
+        server_config.update(
+            speculative_widths=config.speculative_widths,
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active, max(config.speculative_widths), config.speculative_token_capacity
+            ),
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
 
     free, total = torch.cuda.mem_get_info(device)
     memory = dict(
@@ -458,9 +549,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         memory_report=memory,
         close_resources=tuple(close_resources),
         export_zero_ranges=(
-            *storage_ranges([arena.tensor, coop_scratch.ctr, coop_scratch.had_g, coop_scratch.had_u,
-                             coop_scratch.gu_g, coop_scratch.gu_u, coop_scratch.act_out,
-                             coop_scratch.d_out, coop_scratch.out]),
+            *storage_ranges([arena.tensor, *coop_scratch.disposable_tensors()]),
             *completion.zero_ranges(),
         ),
         resources=(
@@ -472,6 +561,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             admission,
             commands,
             arena,
+            spec_owner,
             forwards,
             compiled,
             stream,

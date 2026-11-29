@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Full 42-layer Hy4-flash EXL3 decoder with 4-stream iHC, Engram, and FP32 lm_head."""
+"""Full 42-layer Hy4-flash EXL3 decoder with fused Triton iHC, Engram, and FP32 lm_head."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import torch.nn.functional as F
 
 from ignition.components.collectives import PreparedAllGather, PreparedAllReduce
 from ignition.components.sampling import PreparedSampling
-from ignition.components.state import gather_rows
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.resume import PreparedResumeState
 
@@ -20,54 +19,13 @@ from .moe import (
     EXL3CoopScratch,
     PreparedDenseMLP,
     PreparedEXL3MoE,
-    rms_norm_fp16_out,
-    rms_norm_fp32_out,
+)
+from .triton_ops import (
+    hyper_head_collapse_norm,
+    ihc_apply_add,
+    ihc_pre_norm,
 )
 from .weights import ModelWeights
-
-
-def ihc_mix(
-    streams: torch.Tensor,
-    fn: torch.Tensor,
-    base: torch.Tensor,
-    scale: torch.Tensor,
-    rms_eps: float,
-    hc_eps: float,
-    magnitude: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """4-stream iHC pre/post mix (FP32 exact).
-    streams: (T, H, D) FP32 -> (post (T, H) FP32, collapsed (T, D) FP32).
-    """
-    h = streams.shape[1]
-    flat = streams.flatten(1)  # (T, H * D) FP32
-    inv = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + rms_eps)
-    mixes = F.linear(flat, fn) * inv  # (T, 2H) FP32
-    pre_l, post_l = mixes.split(h, dim=-1)
-    pre = torch.sigmoid(pre_l * scale[0] + base[:h]) + hc_eps
-    post = magnitude * torch.sigmoid(post_l * scale[1] + base[h:]) + hc_eps
-    collapsed = (pre.unsqueeze(-1) * streams).sum(dim=1)
-    return post, collapsed
-
-
-def ihc_apply(streams: torch.Tensor, y: torch.Tensor, post: torch.Tensor) -> torch.Tensor:
-    """streams += post (x) y (FP32)."""
-    return streams + post.unsqueeze(-1) * y.float().unsqueeze(1)
-
-
-def hyper_head_collapse(
-    streams: torch.Tensor,
-    fn: torch.Tensor,
-    base: torch.Tensor,
-    scale: torch.Tensor,
-    rms_eps: float,
-    hc_eps: float,
-) -> torch.Tensor:
-    """Final learned 4-stream collapse before model.norm (FP32)."""
-    flat = streams.flatten(1)
-    inv = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + rms_eps)
-    mixes = F.linear(flat * inv, fn)
-    pre = torch.sigmoid(mixes * scale + base) + hc_eps
-    return (pre.unsqueeze(-1) * streams).sum(dim=1)
 
 
 @dataclass(frozen=True)
@@ -117,17 +75,14 @@ class FP32VocabularyHead:
         self.gather.functional(session=session)
 
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
-        local = F.linear(hidden.float(), self.weight.float())
+        local = torch.mm(hidden.to(torch.float16), self.weight.t(), out_dtype=torch.float32)
         if self.sharded:
-            gathered = self.gather(local)
-            self.logits.copy_(gathered[:, : self.logits.shape[1]])
-            return self.logits
-        self.logits.copy_(local)
-        return self.logits
+            return self.gather(local)
+        return local
 
 
 class PreparedLayer:
-    """One Hy4-flash transformer layer (optional Engram + iHC + MLA + iHC + Dense/EXL3-MoE)."""
+    """One Hy4-flash decoder layer: optional Engram -> fused iHC+Attention -> fused iHC+MLP."""
 
     def __init__(
         self,
@@ -138,6 +93,8 @@ class PreparedLayer:
         coop_scratch: EXL3CoopScratch,
         *,
         mode: str,
+        verify_width: int = 1,
+        capture_snap: bool = False,
         runtime=None,
         engram_gather_runtime=None,
         coordinator=None,
@@ -177,6 +134,8 @@ class PreparedLayer:
             tokens,
             pool,
             mode=mode,
+            verify_width=verify_width,
+            capture_snap=capture_snap,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
@@ -209,28 +168,26 @@ class PreparedLayer:
         if self.engram is not None:
             streams = self.engram(streams, ngram_ids)
 
-        # Attention site
-        post_a, coll_a = ihc_mix(
+        # Fused iHC pre-mix + RMSNorm -> Attention -> Fused iHC apply
+        post_a, x_a = ihc_pre_norm(
             streams, self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale,
-            self.rms_eps, self.hc_eps, self.hc_mag,
+            self.input_layernorm, self.rms_eps, self.hc_eps, self.hc_mag,
         )
-        x_a = rms_norm_fp16_out(coll_a, self.input_layernorm, self.rms_eps)
         y_a = self.self_attn(x_a, metadata)
-        streams = ihc_apply(streams, y_a, post_a)
+        streams = ihc_apply_add(streams, y_a, post_a)
 
-        # MLP site
-        post_m, coll_m = ihc_mix(
+        # Fused iHC pre-mix + RMSNorm -> MLP -> Fused iHC apply
+        post_m, x_m = ihc_pre_norm(
             streams, self.hc_mlp_fn, self.hc_mlp_base, self.hc_mlp_scale,
-            self.rms_eps, self.hc_eps, self.hc_mag,
+            self.post_attention_layernorm, self.rms_eps, self.hc_eps, self.hc_mag,
         )
-        x_m = rms_norm_fp16_out(coll_m, self.post_attention_layernorm, self.rms_eps)
         y_m = self.mlp(x_m)
-        streams = ihc_apply(streams, y_m, post_m)
+        streams = ihc_apply_add(streams, y_m, post_m)
         return streams
 
 
 class PreparedDecoder:
-    """Full Hy4-flash decoder matching PreparedGeneration contract."""
+    """Full Hy4-flash decoder matching PreparedGeneration & speculative verify contracts."""
 
     def __init__(
         self,
@@ -241,6 +198,8 @@ class PreparedDecoder:
         coop_scratch: EXL3CoopScratch,
         *,
         mode: str,
+        verify_width: int = 1,
+        snap_layers: tuple[int, ...] = (),
         runtime=None,
         vocabulary_runtime=None,
         engram_gather_runtime=None,
@@ -253,8 +212,11 @@ class PreparedDecoder:
         self.scratch = scratch
         self.pool = pool
         self.mode = mode
+        self.verify_width = verify_width
+        self.snap_layers = tuple(snap_layers)
         self.auxiliary = None
         tokens = scratch.activations.shape[0]
+        snap_set = set(self.snap_layers)
 
         self.embedding = PreparedEmbedding(
             weights.embedding,
@@ -273,6 +235,8 @@ class PreparedDecoder:
                 pool,
                 coop_scratch,
                 mode=mode,
+                verify_width=verify_width,
+                capture_snap=(layer["index"] in snap_set),
                 runtime=runtime,
                 engram_gather_runtime=engram_gather_runtime,
                 coordinator=coordinator,
@@ -281,6 +245,7 @@ class PreparedDecoder:
             )
             for layer in weights.layers
         )
+        self.layer_by_idx = {l.index: l for l in self.layers}
 
         self.head = FP32VocabularyHead(
             weights.head,
@@ -297,45 +262,62 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         c = self.config
-        # Build (T, 3) n-gram history windows BEFORE updating engram_history
         ngram_ids = build_ngram_windows(
             metadata.token_ids,
             metadata,
             self.pool.engram_history,
             mode=self.mode,
             pad_id=c.engram_pad_id,
+            verify_width=self.verify_width,
         )
 
         emb = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
-        # Expand to 4 FP32 streams: (T, 4, 3072)
         streams = emb.float().unsqueeze(1).expand(-1, c.hc_mult, -1).contiguous()
 
         for layer in self.layers:
             streams = layer(streams, metadata, ngram_ids)
 
-        # Persist Engram 2-token history for next step
-        commit_engram_history(
-            metadata.token_ids,
-            metadata,
-            self.pool.engram_history,
-            mode=self.mode,
-            pad_id=c.engram_pad_id,
-        )
+        if self.mode != "verify":
+            commit_engram_history(
+                metadata.token_ids,
+                metadata,
+                self.pool.engram_history,
+                mode=self.mode,
+                pad_id=c.engram_pad_id,
+            )
 
-        # Collapse streams -> model.norm -> sample rows -> FP32 lm_head
-        collapsed = hyper_head_collapse(
+        # Fused HyperHead collapse + model.norm -> BF16
+        normed_bf16 = hyper_head_collapse_norm(
             streams,
             self.weights.hc_head_fn,
             self.weights.hc_head_base,
             self.weights.hc_head_scale,
+            self.weights.norm,
             c.rms_norm_eps,
             c.hc_eps,
         )
-        normed = rms_norm_fp32_out(collapsed, self.weights.norm, c.rms_norm_eps)
-        sampled_f32 = normed.index_select(0, metadata.sample_indices.to(torch.int64))
-        hidden_bf16 = sampled_f32.to(torch.bfloat16)
-        self.scratch.hidden.copy_(hidden_bf16)
-        logits = self.head(sampled_f32)
+        sampled_bf16 = normed_bf16.index_select(0, metadata.sample_indices.to(torch.int64))
+        self.scratch.hidden.copy_(sampled_bf16)
+        logits = self.head(sampled_bf16)
+
+        if self.snap_layers:
+            # Persist accepted/endpoint DFly2 snapshots on decode & prefill so next speculative round starts warm
+            if self.mode != "verify":
+                snaps = torch.stack(
+                    [self.layer_by_idx[i].self_attn.last_snap.index_select(0, metadata.sample_indices.to(torch.int64))
+                     for i in self.snap_layers],
+                    dim=1,
+                )  # (rows, 5, 2048) int32
+                live_req = metadata.lengths > 0
+                safe_r = torch.where(live_req, metadata.state_rows.to(torch.int64), 0)
+                cur_snaps = self.pool.dfly_snaps.index_select(0, safe_r)
+                self.pool.dfly_snaps.index_copy_(
+                    0, safe_r, torch.where(live_req.view(-1, 1, 1), snaps, cur_snaps)
+                )
+                cur_val = self.pool.dfly_valid.index_select(0, safe_r)
+                self.pool.dfly_valid.index_copy_(
+                    0, safe_r, torch.where(live_req.view(-1, 1), torch.ones_like(cur_val), cur_val)
+                )
         return self.scratch.hidden, logits, None, None
 
 

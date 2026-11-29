@@ -77,6 +77,21 @@ class EngramLayerWeight:
 
 
 @dataclass(frozen=True)
+class DFlyWeights:
+    enorm: torch.Tensor
+    hnorm: torch.Tensor
+    eh_proj: torch.Tensor
+    fusion_gate: torch.Tensor
+    layers: tuple[dict[str, Any], ...]
+    final_norm: torch.Tensor
+    corr_hidden_norm: torch.Tensor
+    corr_embed_norm: torch.Tensor
+    corr_gate: torch.Tensor
+    corr_up: torch.Tensor
+    corr_down: torch.Tensor
+
+
+@dataclass(frozen=True)
 class ModelWeights:
     config: ModelConfig
     shard: TensorParallelShard
@@ -91,6 +106,7 @@ class ModelWeights:
     allocated_bytes: int
     mapped_host_bytes: int
     draft: Any = None
+    dfly: DFlyWeights | None = None
 
     @classmethod
     def load(
@@ -103,6 +119,7 @@ class ModelWeights:
         layer_subset: tuple[int, ...] | None = None,
         host_engram_layers: tuple[int, ...] = (31,),
         progress=None,
+        load_dfly: bool = False,
     ) -> "ModelWeights":
         root = Path(snapshot).resolve()
         config = ModelConfig.load(root)
@@ -406,6 +423,58 @@ class ModelWeights:
                 layers_list.append(layer)
                 if progress is not None:
                     progress.update(advance=1)
+            dfly_weights: DFlyWeights | None = None
+            if load_dfly and config.has_dfly:
+                dp = "model.dfly_layers"
+                dh0, dh1 = config.dfly_head_range(shard)
+                di0, di1 = config.dfly_intermediate_range(shard)
+                d_local_heads = dh1 - dh0
+                dfly_layers_list: list[dict[str, Any]] = []
+                for di, target_l in enumerate(config.dfly_target_layers):
+                    lp = f"{dp}.{di}"
+                    ap = f"{lp}.self_attn"
+                    mp = f"{lp}.mlp"
+                    d_q_b = read_cpu(f"{ap}.q_b_proj.weight").view(config.num_heads(target_l), config.qk_head_dim, config.q_lora_rank)[dh0:dh1]
+                    d_kv_b = read_cpu(f"{ap}.kv_b_proj.weight").view(config.num_heads(target_l), config.qk_nope_head_dim + config.v_head_dim, config.kv_lora_rank)[dh0:dh1]
+                    d_w_uk = d_kv_b[:, : config.qk_nope_head_dim, :].contiguous()
+                    d_w_uv = d_kv_b[:, config.qk_nope_head_dim :, :].transpose(1, 2).contiguous()
+                    d_gate_w = read_cpu(f"{ap}.linear_gate.weight").view(config.num_heads(target_l), config.v_head_dim, config.hidden)[dh0:dh1]
+                    d_o_w = read_cpu(f"{ap}.o_proj.weight").view(config.hidden, config.num_heads(target_l), config.v_head_dim)[:, dh0:dh1, :]
+                    d_sinks = read_cpu(f"{ap}.learnable_sink_param").reshape(-1)[dh0:dh1]
+                    dfly_layers_list.append({
+                        "draft_idx": di,
+                        "target_layer_idx": target_l,
+                        "local_heads": d_local_heads,
+                        "input_layernorm": to_dev(read_cpu(f"{lp}.input_layernorm.weight"), torch.float32),
+                        "post_attention_layernorm": to_dev(read_cpu(f"{lp}.post_attention_layernorm.weight"), torch.float32),
+                        "q_a_proj": to_dev(read_cpu(f"{ap}.q_a_proj.weight"), torch.float16),
+                        "q_a_layernorm": to_dev(read_cpu(f"{ap}.q_a_layernorm.weight"), torch.float32),
+                        "q_b_proj": to_dev(d_q_b.reshape(d_local_heads * config.qk_head_dim, config.q_lora_rank), torch.float16),
+                        "kv_a_proj": to_dev(read_cpu(f"{ap}.kv_a_proj_with_mqa.weight"), torch.float16),
+                        "kv_a_layernorm": to_dev(read_cpu(f"{ap}.kv_a_layernorm.weight"), torch.float32),
+                        "w_uk": to_dev(d_w_uk, torch.float16),
+                        "w_uv": to_dev(d_w_uv, torch.float16),
+                        "linear_gate": to_dev(d_gate_w.reshape(d_local_heads * config.v_head_dim, config.hidden), torch.float16),
+                        "o_proj": to_dev(d_o_w.reshape(config.hidden, d_local_heads * config.v_head_dim), torch.float16),
+                        "post_proj_norm": to_dev(read_cpu(f"{ap}.post_proj_norm.weight"), torch.float32),
+                        "sinks": to_dev(d_sinks, torch.float32),
+                        "mlp_gate": to_dev(read_cpu(f"{mp}.gate_proj.weight")[di0:di1].contiguous(), torch.float16),
+                        "mlp_up": to_dev(read_cpu(f"{mp}.up_proj.weight")[di0:di1].contiguous(), torch.float16),
+                        "mlp_down": to_dev(read_cpu(f"{mp}.down_proj.weight")[:, di0:di1].contiguous(), torch.float16),
+                    })
+                dfly_weights = DFlyWeights(
+                    enorm=to_dev(read_cpu(f"{dp}.mtp_fusion.enorm.weight"), torch.float32),
+                    hnorm=to_dev(read_cpu(f"{dp}.mtp_fusion.hnorm.weight"), torch.float32),
+                    eh_proj=to_dev(read_cpu(f"{dp}.mtp_fusion.eh_proj.weight"), torch.float16),
+                    fusion_gate=to_dev(read_cpu(f"{dp}.mtp_fusion.gate"), torch.float32),
+                    layers=tuple(dfly_layers_list),
+                    final_norm=to_dev(read_cpu(f"{dp}.final_norm.weight"), torch.float32),
+                    corr_hidden_norm=to_dev(read_cpu(f"{dp}.hidden_correction.hidden_norm.weight"), torch.float32),
+                    corr_embed_norm=to_dev(read_cpu(f"{dp}.hidden_correction.embed_norm.weight"), torch.float32),
+                    corr_gate=to_dev(read_cpu(f"{dp}.hidden_correction.gate_proj.weight"), torch.float16),
+                    corr_up=to_dev(read_cpu(f"{dp}.hidden_correction.up_proj.weight"), torch.float16),
+                    corr_down=to_dev(read_cpu(f"{dp}.hidden_correction.down_proj.weight"), torch.float16),
+                )
         finally:
             handles.clear()
 
@@ -423,4 +492,5 @@ class ModelWeights:
             engrams=engrams,
             allocated_bytes=after - before,
             mapped_host_bytes=mapped_host_bytes,
+            dfly=dfly_weights,
         )
