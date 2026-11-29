@@ -6,10 +6,11 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ignition.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.collectives import PreparedAllGather
 from ignition.preparation.persistent import persistent_copy
 
 from .config import ENGRAM_MASKED_IDS, ModelConfig
+from .triton_ops import engram_gate_add_fp32, engram_unpack_rms_norm_bf16
 from .weights import EngramLayerWeight
 
 
@@ -180,40 +181,25 @@ class PreparedEngram:
         flat = rows.reshape(-1)
         # Gather packed FP8 E4M3 + BF16 scale (98 bytes/row) from VRAM or UVA pinned host RAM
         packed = self.w.table_mem.index_select(0, flat)  # (T * local_heads, 98) uint8
-        d = self.head_dim
-        codes = packed[:, :d].contiguous().view(torch.float8_e4m3fn).to(torch.bfloat16)
-        scales = packed[:, d:].contiguous().view(torch.bfloat16)
-        e_local = (codes * scales).view(t_len, self.local_heads, d)
-
-        # Per-head RMSNorm independently per head BEFORE TP2 all-gather!
-        e_norm = torch.stack(
-            [F.rms_norm(e_local[:, h, :], (d,), self.w.head_norm[h], None) for h in range(self.local_heads)],
-            dim=1,
-        ).reshape(t_len, self.local_heads * d)
+        e_norm = engram_unpack_rms_norm_bf16(packed, self.w.head_norm, t_len, self.local_heads)
 
         if self.sharded:
             e = self.gather(e_norm)  # (T, 1536) BF16
         else:
             e = e_norm  # (T, 1536) BF16
 
-        # Exact Hy4 Engram delta (BF16 math matching hy_v4_engram.py)
-        val = F.linear(e, self.w.value_w, self.w.value_b)
-        main = self.w.pre_gamma * _rms_norm_bf16(val, None)  # (T, 3072) BF16
-        hs = streams.to(torch.bfloat16)  # (T, 4, 3072)
-        inv_sqrt_d = self.hidden ** -0.5
-
-        outs = []
-        for h in range(self.hc_mult):
-            key = _rms_norm_bf16(F.linear(e, self.w.key_w[h], self.w.key_b[h]), self.w.norm_key[h])
-            q = _rms_norm_bf16(hs[:, h, :], self.w.norm_query[h])
-            g = (key * q).sum(dim=-1) * inv_sqrt_d
-            g = torch.sigmoid(g.abs().clamp_min(1e-6).sqrt() * g.sign())
-            outs.append(g.unsqueeze(-1) * main + self.w.hc_scale[h] * main)
-        delta = torch.stack(outs, dim=1)  # (T, 4, 3072) BF16
-
-        own = ~(ngram_ids[:, 0:1] == self.masked_ids.view(1, -1)).any(dim=1)  # (T,) bool
-        delta = delta.masked_fill(~own.view(t_len, 1, 1), 0.0)
-        return streams + delta.to(streams.dtype)
+        # Single packed GEMM for [value; key_0..3] + single fused 4-stream gate & FP32 add kernel
+        vk = F.linear(e, self.w.vk_w, self.w.vk_b).view(t_len, self.hc_mult + 1, self.hidden)
+        return engram_gate_add_fp32(
+            streams,
+            vk,
+            self.w.pre_gamma,
+            self.w.norm_key,
+            self.w.norm_query,
+            self.w.hc_scale,
+            ngram_ids[:, 0],
+            ENGRAM_MASKED_IDS,
+        )
 
 
 def commit_engram_history_speculative(

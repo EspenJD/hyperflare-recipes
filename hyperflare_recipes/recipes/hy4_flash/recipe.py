@@ -112,7 +112,7 @@ RECIPE = Recipe(
     parameters=Hy4FlashParameters(
         max_concurrency=4,
         max_concurrency_limit=16,
-        prefill_chunk=512,
+        prefill_chunk=2048,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=5, token_capacity=24),
     ),
 )

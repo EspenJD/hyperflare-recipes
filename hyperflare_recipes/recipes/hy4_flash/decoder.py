@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from ignition.components.collectives import PreparedAllGather, PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, prepare_sampling_broadcast
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.resume import PreparedResumeState
@@ -382,7 +382,8 @@ class Hy4Resume:
         )
         self.completion = PreparedSampling(self.logits, *args)
         self.completion.prepare()
-        self.completion.prepare_broadcast(
+        prepare_sampling_broadcast(
+            self.completion,
             runtime=vocabulary_runtime,
             session=session,
             coordinator=coordinator,

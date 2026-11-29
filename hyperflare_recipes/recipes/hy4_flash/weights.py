@@ -66,11 +66,9 @@ class EngramLayerWeight:
     local_head_start: int
     local_head_count: int
     head_norm: torch.Tensor          # (local_heads, 96) BF16 CUDA
-    value_w: torch.Tensor            # (3072, 1536) BF16 CUDA
-    value_b: torch.Tensor            # (3072,) BF16 CUDA
-    pre_gamma: torch.Tensor          # (3072,) or (1,) BF16 CUDA
-    key_w: torch.Tensor              # (4, 3072, 1536) BF16 CUDA
-    key_b: torch.Tensor              # (4, 3072) BF16 CUDA
+    vk_w: torch.Tensor               # (5 * 3072, 1536) BF16 CUDA [value; key_0..3]
+    vk_b: torch.Tensor               # (5 * 3072,) BF16 CUDA [value_b; key_b_0..3]
+    pre_gamma: torch.Tensor          # (3072,) BF16 CUDA
     norm_key: torch.Tensor           # (4, 3072) BF16 CUDA
     norm_query: torch.Tensor         # (4, 3072) BF16 CUDA
     hc_scale: torch.Tensor           # (4, ...) BF16 CUDA
@@ -86,8 +84,8 @@ class DFlyWeights:
     final_norm: torch.Tensor
     corr_hidden_norm: torch.Tensor
     corr_embed_norm: torch.Tensor
-    corr_gate: torch.Tensor
-    corr_up: torch.Tensor
+    corr_h_gu: torch.Tensor          # (6144, 3072) FP16 [corr_gate_h; corr_up_h]
+    corr_e_gu: torch.Tensor          # (6144, 3072) FP16 [corr_gate_e; corr_up_e]
     corr_down: torch.Tensor
 
 
@@ -204,23 +202,13 @@ class ModelWeights:
                     "hc_mlp_scale": to_dev(read_cpu(f"{p}.hc_mlp_layer.hc_pre.hc_scale"), torch.float32),
                     "input_layernorm": to_dev(read_cpu(f"{p}.input_layernorm.weight"), torch.bfloat16),
                     "post_attention_layernorm": to_dev(read_cpu(f"{p}.post_attention_layernorm.weight"), torch.bfloat16),
-                    # Attention
-                    "q_a_proj": to_dev(read_cpu(f"{a}.q_a_proj.weight"), torch.float16),
+                    # Attention (packed qkvg_proj = [q_a, kv_a, linear_gate (, ix_tk, ix_hw)])
                     "q_a_layernorm": to_dev(read_cpu(f"{a}.q_a_layernorm.weight"), torch.bfloat16),
                     "q_b_proj": to_dev(
                         read_cpu(f"{a}.q_b_proj.weight", (slice(h0 * (nope + rope), h1 * (nope + rope)), slice(None))),
                         torch.float16,
                     ),
-                    # Slice trailing zero-padding (640 -> 576 = kv_lora_rank + qk_rope_head_dim)
-                    "kv_a_proj": to_dev(
-                        read_cpu(f"{a}.kv_a_proj_with_mqa.weight", (slice(0, kv_rank + rope), slice(None))),
-                        torch.float16,
-                    ),
                     "kv_a_layernorm": to_dev(read_cpu(f"{a}.kv_a_layernorm.weight"), torch.bfloat16),
-                    "linear_gate": to_dev(
-                        read_cpu(f"{a}.linear_gate.weight", (slice(h0 * vd, h1 * vd), slice(None))),
-                        torch.float16,
-                    ),
                     "o_proj": to_dev(
                         read_cpu(f"{a}.o_proj.weight", (slice(None), slice(h0 * vd, h1 * vd))),
                         torch.float16,
@@ -228,6 +216,16 @@ class ModelWeights:
                     "post_proj_norm": to_dev(read_cpu(f"{a}.post_proj_norm.weight"), torch.bfloat16),
                     "sinks": to_dev(read_cpu(f"{a}.learnable_sink_param", slice(h0, h1)), torch.float32),
                 }
+                qkvg_parts = [
+                    read_cpu(f"{a}.q_a_proj.weight"),
+                    read_cpu(f"{a}.kv_a_proj_with_mqa.weight", (slice(0, kv_rank + rope), slice(None))),
+                    read_cpu(f"{a}.linear_gate.weight", (slice(h0 * vd, h1 * vd), slice(None))),
+                ]
+                if is_idx:
+                    c = f"{a}.compressed_indexer"
+                    qkvg_parts.append(read_cpu(f"{c}.token_key_projection.weight"))
+                    qkvg_parts.append(read_cpu(f"{c}.head_weight_projection.weight"))
+                layer["qkvg_proj"] = to_dev(torch.cat(qkvg_parts, dim=0), torch.float16)
 
                 # Split kv_b_proj into absorbed w_uk (lh, nope, kv_rank) and w_uv (lh, kv_rank, vd)
                 kv_b = read_cpu(
@@ -240,8 +238,6 @@ class ModelWeights:
                 if is_idx:
                     c = f"{a}.compressed_indexer"
                     layer["ix_q"] = to_dev(read_cpu(f"{c}.query_projection.weight"), torch.float16)
-                    layer["ix_hw"] = to_dev(read_cpu(f"{c}.head_weight_projection.weight"), torch.float16)
-                    layer["ix_tk"] = to_dev(read_cpu(f"{c}.token_key_projection.weight"), torch.float16)
                     layer["ix_tk_norm"] = to_dev(read_cpu(f"{c}.token_key_norm.weight"), torch.bfloat16)
                     layer["ix_kv"] = to_dev(read_cpu(f"{c}.key_value_projection.weight"), torch.float32)
                     layer["ix_kg"] = to_dev(read_cpu(f"{c}.key_gate_projection.weight"), torch.float32)
@@ -250,19 +246,35 @@ class ModelWeights:
 
                 if config.is_dense_mlp(i):
                     d0, d1 = config.dense_intermediate_range(shard)
-                    layer["mlp_gate"] = to_dev(read_cpu(f"{m}.gate_proj.weight", (slice(d0, d1), slice(None))), torch.float16)
-                    layer["mlp_up"] = to_dev(read_cpu(f"{m}.up_proj.weight", (slice(d0, d1), slice(None))), torch.float16)
+                    layer["mlp_gu"] = to_dev(
+                        torch.cat(
+                            (
+                                read_cpu(f"{m}.gate_proj.weight", (slice(d0, d1), slice(None))),
+                                read_cpu(f"{m}.up_proj.weight", (slice(d0, d1), slice(None))),
+                            ),
+                            dim=0,
+                        ),
+                        torch.float16,
+                    )
                     layer["mlp_down"] = to_dev(read_cpu(f"{m}.down_proj.weight", (slice(None), slice(d0, d1))), torch.float16)
                     layer["mlp_post_norm"] = to_dev(read_cpu(f"{m}.post_fc2_norm.weight"), torch.bfloat16)
                 else:
                     layer["router_w"] = to_dev(read_cpu(f"{m}.gate.weight"), torch.float16)
-                    layer["router_w_t"] = to_dev(read_cpu(f"{m}.gate.weight").t(), torch.float16)
                     layer["router_bias"] = to_dev(read_cpu(f"{m}.gate.e_score_correction_bias"), torch.float32)
-                    layer["latent_in"] = to_dev(read_cpu(f"{m}.routed_expert_down_proj.weight"), torch.float16)
                     layer["latent_out"] = to_dev(read_cpu(f"{m}.routed_expert_up_proj.weight"), torch.float16)
                     s0, s1 = config.shared_intermediate_range(shard)
-                    layer["sh_gate"] = to_dev(read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(s0, s1), slice(None))), torch.float16)
-                    layer["sh_up"] = to_dev(read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(s0, s1), slice(None))), torch.float16)
+                    layer["sh_inter"] = s1 - s0
+                    layer["sh_gu_lat"] = to_dev(
+                        torch.cat(
+                            (
+                                read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(s0, s1), slice(None))),
+                                read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(s0, s1), slice(None))),
+                                read_cpu(f"{m}.routed_expert_down_proj.weight"),
+                            ),
+                            dim=0,
+                        ),
+                        torch.float16,
+                    )
                     layer["sh_down"] = to_dev(read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(s0, s1))), torch.float16)
                     layer["mlp_post_norm"] = to_dev(read_cpu(f"{m}.combine_output_norm.weight"), torch.bfloat16)
 
@@ -378,12 +390,20 @@ class ModelWeights:
                         torch.stack([read_cpu(f"{ek}.lookup_per_head_norms.{h}.weight") for h in range(eh0, eh1)], dim=0),
                         torch.bfloat16,
                     )
-                    key_w = to_dev(
-                        torch.stack([read_cpu(f"{ek}.key_projs.{h}.weight") for h in range(config.hc_mult)], dim=0),
+                    vk_w = to_dev(
+                        torch.cat(
+                            [read_cpu(f"{ek}.value_proj.weight")]
+                            + [read_cpu(f"{ek}.key_projs.{h}.weight") for h in range(config.hc_mult)],
+                            dim=0,
+                        ),
                         torch.bfloat16,
                     )
-                    key_b = to_dev(
-                        torch.stack([read_cpu(f"{ek}.key_projs.{h}.bias") for h in range(config.hc_mult)], dim=0),
+                    vk_b = to_dev(
+                        torch.cat(
+                            [read_cpu(f"{ek}.value_proj.bias")]
+                            + [read_cpu(f"{ek}.key_projs.{h}.bias") for h in range(config.hc_mult)],
+                            dim=0,
+                        ),
                         torch.bfloat16,
                     )
                     norm_key = to_dev(
@@ -410,11 +430,9 @@ class ModelWeights:
                         local_head_start=eh0,
                         local_head_count=elh,
                         head_norm=head_norm,
-                        value_w=to_dev(read_cpu(f"{ek}.value_proj.weight"), torch.bfloat16),
-                        value_b=to_dev(read_cpu(f"{ek}.value_proj.bias"), torch.bfloat16),
+                        vk_w=vk_w,
+                        vk_b=vk_b,
                         pre_gamma=to_dev(read_cpu(f"{ek}.unified_pre_gamma"), torch.bfloat16),
-                        key_w=key_w,
-                        key_b=key_b,
                         norm_key=norm_key,
                         norm_query=norm_query,
                         hc_scale=hc_scale,
@@ -447,21 +465,40 @@ class ModelWeights:
                         "local_heads": d_local_heads,
                         "input_layernorm": to_dev(read_cpu(f"{lp}.input_layernorm.weight"), torch.float32),
                         "post_attention_layernorm": to_dev(read_cpu(f"{lp}.post_attention_layernorm.weight"), torch.float32),
-                        "q_a_proj": to_dev(read_cpu(f"{ap}.q_a_proj.weight"), torch.float16),
+                        "qkvg_proj": to_dev(
+                            torch.cat(
+                                (
+                                    read_cpu(f"{ap}.q_a_proj.weight"),
+                                    read_cpu(f"{ap}.kv_a_proj_with_mqa.weight")[: config.kv_lora_rank + config.qk_rope_head_dim],
+                                    d_gate_w.reshape(d_local_heads * config.v_head_dim, config.hidden),
+                                ),
+                                dim=0,
+                            ),
+                            torch.float16,
+                        ),
                         "q_a_layernorm": to_dev(read_cpu(f"{ap}.q_a_layernorm.weight"), torch.float32),
                         "q_b_proj": to_dev(d_q_b.reshape(d_local_heads * config.qk_head_dim, config.q_lora_rank), torch.float16),
-                        "kv_a_proj": to_dev(read_cpu(f"{ap}.kv_a_proj_with_mqa.weight"), torch.float16),
                         "kv_a_layernorm": to_dev(read_cpu(f"{ap}.kv_a_layernorm.weight"), torch.float32),
                         "w_uk": to_dev(d_w_uk, torch.float16),
                         "w_uv": to_dev(d_w_uv, torch.float16),
-                        "linear_gate": to_dev(d_gate_w.reshape(d_local_heads * config.v_head_dim, config.hidden), torch.float16),
                         "o_proj": to_dev(d_o_w.reshape(config.hidden, d_local_heads * config.v_head_dim), torch.float16),
                         "post_proj_norm": to_dev(read_cpu(f"{ap}.post_proj_norm.weight"), torch.float32),
                         "sinks": to_dev(d_sinks, torch.float32),
-                        "mlp_gate": to_dev(read_cpu(f"{mp}.gate_proj.weight")[di0:di1].contiguous(), torch.float16),
-                        "mlp_up": to_dev(read_cpu(f"{mp}.up_proj.weight")[di0:di1].contiguous(), torch.float16),
+                        "mlp_gu": to_dev(
+                            torch.cat(
+                                (
+                                    read_cpu(f"{mp}.gate_proj.weight")[di0:di1],
+                                    read_cpu(f"{mp}.up_proj.weight")[di0:di1],
+                                ),
+                                dim=0,
+                            ),
+                            torch.float16,
+                        ),
                         "mlp_down": to_dev(read_cpu(f"{mp}.down_proj.weight")[:, di0:di1].contiguous(), torch.float16),
                     })
+                cg = read_cpu(f"{dp}.hidden_correction.gate_proj.weight")
+                cu = read_cpu(f"{dp}.hidden_correction.up_proj.weight")
+                hd = config.hidden
                 dfly_weights = DFlyWeights(
                     enorm=to_dev(read_cpu(f"{dp}.mtp_fusion.enorm.weight"), torch.float32),
                     hnorm=to_dev(read_cpu(f"{dp}.mtp_fusion.hnorm.weight"), torch.float32),
@@ -471,8 +508,8 @@ class ModelWeights:
                     final_norm=to_dev(read_cpu(f"{dp}.final_norm.weight"), torch.float32),
                     corr_hidden_norm=to_dev(read_cpu(f"{dp}.hidden_correction.hidden_norm.weight"), torch.float32),
                     corr_embed_norm=to_dev(read_cpu(f"{dp}.hidden_correction.embed_norm.weight"), torch.float32),
-                    corr_gate=to_dev(read_cpu(f"{dp}.hidden_correction.gate_proj.weight"), torch.float16),
-                    corr_up=to_dev(read_cpu(f"{dp}.hidden_correction.up_proj.weight"), torch.float16),
+                    corr_h_gu=to_dev(torch.cat((cg[:, :hd], cu[:, :hd]), dim=0), torch.float16),
+                    corr_e_gu=to_dev(torch.cat((cg[:, hd:], cu[:, hd:]), dim=0), torch.float16),
                     corr_down=to_dev(read_cpu(f"{dp}.hidden_correction.down_proj.weight"), torch.float16),
                 )
         finally:

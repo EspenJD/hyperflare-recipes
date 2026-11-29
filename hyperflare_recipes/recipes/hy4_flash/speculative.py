@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from ignition.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.components.state import gather_rows, save_hidden
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
@@ -250,10 +250,11 @@ class PreparedHy4SpeculativeRound:
             dfly_ok = active & (o.pool.dfly_valid.index_select(0, safe_states).squeeze(-1) > 0) & (before > 0)
 
             z = self.draft.block_forward(candidates[:, 0], previous, snaps, before, pages, dfly_ok)
+            h_gu_all = self.draft.prepare_correction(z)
             for i, prop in enumerate(proposals):
                 prev_tok = candidates[:, 0] if i == 0 else drafts[:, i - 1]
                 proposing = dfly_ok & (i < limits - 1)
-                d_logits = self.draft.correction_logits(z[:, i + 1], prev_tok)
+                d_logits = self.draft.correction_logits_fast(z[:, i + 1], h_gu_all[:, i], prev_tok)
                 p_scratch = {
                     k: torch.empty(shape, dtype=dtype, device=device)
                     for k, (shape, dtype) in prop.layout.items()

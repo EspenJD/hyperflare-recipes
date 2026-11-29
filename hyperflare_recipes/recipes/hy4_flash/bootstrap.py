@@ -26,8 +26,8 @@ from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.collectives import (
-    CollectivePreparation,
+from ignition.preparation.collectives import CollectivePreparation
+from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
@@ -259,7 +259,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "headers": [s.header_sha256 for s in manifest.shards],
                     "world_size": shard.world_size,
                     "dfly": drafting,
-                    "contract": "hy4_flash.exl3.v2",
+                    "contract": "hy4_flash.exl3.v3",
                 },
                 sort_keys=True,
             ).encode()
@@ -359,7 +359,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         coop_scratch,
                         mode=mode,
                         snap_layers=snap_layers,
-                        runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                        runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
                         vocabulary_runtime=vocabulary_collective,
                         engram_gather_runtime=engram_collective,
                         coordinator=coordinator,

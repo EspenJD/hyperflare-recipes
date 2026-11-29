@@ -8,7 +8,7 @@ import sys
 import torch
 import torch.nn.functional as F
 
-from ignition.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_copy
 
 from .config import ModelConfig, PAGE_TOKENS
@@ -81,27 +81,25 @@ class PreparedAttention:
         self.index_candidate_topk = config.index_candidate_topk
         self.index_scale = (self.index_head_dim ** -0.5) * (self.index_n_heads ** -0.5)
 
-        self.q_a_proj = layer["q_a_proj"]
+        self.qkvg_proj = layer["qkvg_proj"]
         self.q_a_norm = layer["q_a_layernorm"]
         self.q_b_proj = layer["q_b_proj"]
-        self.kv_a_proj = layer["kv_a_proj"]
         self.kv_a_norm = layer["kv_a_layernorm"]
         self.w_uk = layer["w_uk"]
         self.w_uv = layer["w_uv"]
-        self.linear_gate = layer["linear_gate"]
         self.o_proj = layer["o_proj"]
         self.post_proj_norm = layer["post_proj_norm"]
         self.sinks = layer["sinks"]
         self.local_heads = self.sinks.shape[0]
+        self.q_rank = config.q_lora_rank
+        self.gate_dim = self.local_heads * self.vd
 
-        device = self.q_a_proj.device
+        device = self.qkvg_proj.device
         theta = config.rope_theta_indexed if self.is_indexed else config.rope_theta_sliding
         self.inv_freq = persistent_copy(_rope_inv_freq(theta, self.rope, device))
 
         if self.is_indexed:
             self.ix_q = layer["ix_q"]
-            self.ix_hw = layer["ix_hw"]
-            self.ix_tk = layer["ix_tk"]
             self.ix_tk_norm = layer["ix_tk_norm"]
             self.ix_kv = layer["ix_kv"]
             self.ix_kg = layer["ix_kg"]
@@ -123,18 +121,30 @@ class PreparedAttention:
         else:
             self.reduce = None
 
-    def _project_qkv(self, x: torch.Tensor, pos: torch.Tensor):
+    def _project_qkvg(self, x: torch.Tensor, pos: torch.Tensor):
         t_len = x.shape[0]
-        q_resid = rms_norm_fp16(F.linear(x, self.q_a_proj), self.q_a_norm, self.eps)
+        qkvg = F.linear(x, self.qkvg_proj)
+        o1 = self.q_rank
+        o2 = o1 + self.kv_rank
+        o3 = o2 + self.rope
+        o4 = o3 + self.gate_dim
+
+        q_resid = rms_norm_fp16(qkvg[:, :o1], self.q_a_norm, self.eps)
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
         q_nope = q[:, :, : self.nope]
-        q_pe = rope_interleaved_fp16(q[:, :, self.nope :].contiguous(), pos, self.inv_freq)
-        q_lat = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1).contiguous()
+        q_pe = rope_interleaved_fp16(q[:, :, self.nope :], pos, self.inv_freq)
+        q_lat = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1)
 
-        kv_a = F.linear(x, self.kv_a_proj)
-        ckv = rms_norm_fp16(kv_a[:, : self.kv_rank].contiguous(), self.kv_a_norm, self.eps)
-        k_pe = rope_interleaved_fp16(kv_a[:, self.kv_rank :].contiguous(), pos, self.inv_freq)
-        return q_lat, q_pe, q_resid, ckv, k_pe
+        ckv = rms_norm_fp16(qkvg[:, o1:o2], self.kv_a_norm, self.eps)
+        k_pe = rope_interleaved_fp16(qkvg[:, o2:o3], pos, self.inv_freq)
+        gate = qkvg[:, o3:o4]
+        if self.is_indexed:
+            o5 = o4 + self.index_head_dim
+            tk_raw = qkvg[:, o4:o5]
+            hw_raw = qkvg[:, o5 : o5 + self.index_n_heads]
+        else:
+            tk_raw = hw_raw = None
+        return q_lat, q_pe, q_resid, ckv, k_pe, gate, tk_raw, hw_raw
 
     def _group_keys(self, members: torch.Tensor, start_pos: torch.Tensor) -> torch.Tensor:
         grouped = members.float()
@@ -176,11 +186,13 @@ class PreparedAttention:
             metadata.state_rows, metadata.starts, metadata.query_start_loc, metadata.requests, pos, live, self.sm_scale,
             has_chunk_keys=True,
         )
-        # Write live chunk tokens into ring (T <= 512 == W so every live slot is unique)
-        ring_write_ckv_kpe(win_ckv, win_kpe, ckv, k_pe, safe_row, safe_pos, live)
+        # Exact tail-W ring write: at most W=512 newest live tokens, guaranteeing unique (pos % W) slots with zero race!
+        end_pos = metadata.starts[0].to(torch.int64) + metadata.lengths[0].to(torch.int64)
+        write_live = live & (pos >= (end_pos - self.window))
+        ring_write_ckv_kpe(win_ckv, win_kpe, ckv, k_pe, safe_row, safe_pos, write_live)
         return o_lat
 
-    def _attend_indexed(self, x, q_lat, q_pe, q_resid, ckv, k_pe, metadata) -> torch.Tensor:
+    def _attend_indexed(self, q_lat, q_pe, q_resid, ckv, k_pe, tk_raw, hw_raw, metadata) -> torch.Tensor:
         ext = _ext()
         ckv_pages, kpe_pages, kidx_pages, kpool_pages = self.pool.indexed_planes(self.layer_idx)
         r = self.index_ratio
@@ -192,7 +204,7 @@ class PreparedAttention:
         tok_bt = metadata.token_page_table
         max_pages = tok_bt.shape[1]
 
-        tk = rms_norm_fp16(F.linear(x, self.ix_tk), self.ix_tk_norm, self.eps)
+        tk = rms_norm_fp16(tk_raw, self.ix_tk_norm, self.eps)
         indexed_write_planes(ckv_pages, kpe_pages, kidx_pages, ckv, k_pe, tk, tok_bt, safe_pos, live)
 
         # Update compressed group keys in kpool_pages for every touched group
@@ -213,7 +225,7 @@ class PreparedAttention:
         # Compressed indexer query & zero-copy paged scoring
         qi = F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
         qi = rope_tail_fp16(qi, safe_pos, self.inv_freq, self.rope)
-        hw = F.linear(x, self.ix_hw).float()
+        hw = hw_raw.float()
 
         g_total = max_pages * gpp
         k_sel = min(self.index_group_topk - 1, g_total)
@@ -242,14 +254,13 @@ class PreparedAttention:
     def __call__(self, x: torch.Tensor, metadata) -> torch.Tensor:
         t_len = x.shape[0]
         safe_pos = metadata.positions.clamp(min=0)
-        q_lat, q_pe, q_resid, ckv, k_pe = self._project_qkv(x, safe_pos)
+        q_lat, q_pe, q_resid, ckv, k_pe, gate, tk_raw, hw_raw = self._project_qkvg(x, safe_pos)
         if self.is_indexed:
-            o_lat = self._attend_indexed(x, q_lat, q_pe, q_resid, ckv, k_pe, metadata)
+            o_lat = self._attend_indexed(q_lat, q_pe, q_resid, ckv, k_pe, tk_raw, hw_raw, metadata)
         else:
             o_lat = self._attend_sliding(q_lat, q_pe, ckv, k_pe, metadata)
 
         o_unfolded = torch.bmm(o_lat.transpose(0, 1).contiguous(), self.w_uv).transpose(0, 1).reshape(t_len, self.local_heads * self.vd)
-        gate = F.linear(x, self.linear_gate)
         o_gated = gate_mul_fp16(o_unfolded, gate)
         partial = F.linear(o_gated, self.o_proj)
         if self.sharded:

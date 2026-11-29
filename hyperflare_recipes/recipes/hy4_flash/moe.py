@@ -7,11 +7,11 @@ import sys
 import torch
 import torch.nn.functional as F
 
-from ignition.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_zeros
 
 from .config import ModelConfig
-from .triton_ops import rms_norm_fp16, rms_norm_fp32
+from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16
 from .weights import EXL3ExpertsWeight
 
 _EXL3_EXT_PATH = "/work/exl3_ext_venv"
@@ -105,14 +105,13 @@ class PreparedDenseMLP:
         session=None,
         name: str,
     ):
-        self.gate = layer["mlp_gate"]
-        self.up = layer["mlp_up"]
+        self.mlp_gu = layer["mlp_gu"]
         self.down = layer["mlp_down"]
         self.post_norm = layer["mlp_post_norm"]
         self.eps = config.rms_norm_eps
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
-            device = self.gate.device
+            device = self.mlp_gu.device
             src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
             dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
             self.reduce = PreparedAllReduce(
@@ -123,9 +122,7 @@ class PreparedDenseMLP:
             self.reduce = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        g = F.linear(x, self.gate)
-        u = F.linear(x, self.up)
-        act = F.silu(g.float()).to(torch.float16) * u
+        act = silu_mul_packed_fp16(F.linear(x, self.mlp_gu))
         partial = F.linear(act, self.down)
         if self.sharded:
             combined = self.reduce(partial.to(torch.bfloat16))
@@ -157,10 +154,9 @@ class PreparedEXL3MoE:
         self.act_limit = config.swiglu_limit
         self.router_w = layer["router_w"]
         self.router_bias = layer["router_bias"]
-        self.sh_gate = layer["sh_gate"]
-        self.sh_up = layer["sh_up"]
+        self.sh_inter = layer["sh_inter"]
+        self.sh_gu_lat = layer["sh_gu_lat"]
         self.sh_down = layer["sh_down"]
-        self.latent_in = layer["latent_in"]
         self.latent_out = layer["latent_out"]
         self.post_norm = layer["mlp_post_norm"]
         self.experts: EXL3ExpertsWeight = layer["experts"]
@@ -263,12 +259,11 @@ class PreparedEXL3MoE:
         t_len = x.shape[0]
         sel, rw = self._route(x)
 
-        sg = F.linear(x, self.sh_gate)
-        su = F.linear(x, self.sh_up)
-        s_act = F.silu(sg.float()).to(torch.float16) * su
+        proj = F.linear(x, self.sh_gu_lat)
+        s2 = 2 * self.sh_inter
+        s_act = silu_mul_packed_fp16(proj[:, :s2])
         sh_out = F.linear(s_act, self.sh_down)
-
-        lat_in = F.linear(x, self.latent_in)
+        lat_in = proj[:, s2:].contiguous()
 
         ex = self.experts
         cs = self.coop

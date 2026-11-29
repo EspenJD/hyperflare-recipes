@@ -9,18 +9,20 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ignition.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_copy
 
 from .attention import _rope_inv_freq
 from .config import ModelConfig
 from .decoder import FP32VocabularyHead
 from .triton_ops import (
+    dfly_corr_act_fp16,
     dfly_paged_mla_flash_attn,
     gate_mul_fp16,
     rms_norm_fp16,
     rms_norm_fp32,
     rope_interleaved_fp16,
+    silu_mul_packed_fp16,
 )
 
 
@@ -56,27 +58,26 @@ class PreparedDFlyBlock:
         self.sm_scale = self.qk_dim ** -0.5
 
         self.input_layernorm = layer["input_layernorm"]
-        self.q_a_proj = layer["q_a_proj"]
+        self.qkvg_proj = layer["qkvg_proj"]
         self.q_a_layernorm = layer["q_a_layernorm"]
         self.q_b_proj = layer["q_b_proj"]
-        self.kv_a_proj = layer["kv_a_proj"]
         self.kv_a_layernorm = layer["kv_a_layernorm"]
         self.w_uk = layer["w_uk"]
         self.w_uv = layer["w_uv"]
-        self.linear_gate = layer["linear_gate"]
         self.o_proj = layer["o_proj"]
         self.post_proj_norm = layer["post_proj_norm"]
         self.sinks = layer["sinks"]
         self.local_heads = self.sinks.shape[0]
+        self.q_rank = config.q_lora_rank
+        self.gate_dim = self.local_heads * self.vd
 
         self.post_attention_layernorm = layer["post_attention_layernorm"]
-        self.mlp_gate = layer["mlp_gate"]
-        self.mlp_up = layer["mlp_up"]
+        self.mlp_gu = layer["mlp_gu"]
         self.mlp_down = layer["mlp_down"]
 
         self.sharded = runtime is not None and runtime.world_size > 1
         if self.sharded:
-            dev = self.q_a_proj.device
+            dev = self.qkvg_proj.device
             s1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
             d1 = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=dev)
             self.attn_reduce = PreparedAllReduce(
@@ -106,15 +107,21 @@ class PreparedDFlyBlock:
         t_len = h.shape[0]
         u = rms_norm_fp16(h, self.input_layernorm, self.eps)
 
-        q_resid = rms_norm_fp16(F.linear(u, self.q_a_proj), self.q_a_layernorm, self.eps)
+        qkvg = F.linear(u, self.qkvg_proj)
+        o1 = self.q_rank
+        o2 = o1 + self.kv_rank
+        o3 = o2 + self.rope
+        o4 = o3 + self.gate_dim
+
+        q_resid = rms_norm_fp16(qkvg[:, :o1], self.q_a_layernorm, self.eps)
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
         q_nope = q[:, :, : self.nope]
-        q_pe = rope_interleaved_fp16(q[:, :, self.nope :].contiguous(), rpos, self.inv_freq)
-        q_lat = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1).contiguous()
+        q_pe = rope_interleaved_fp16(q[:, :, self.nope :], rpos, self.inv_freq)
+        q_lat = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1)
 
-        kv_a = F.linear(u, self.kv_a_proj)
-        b_ckv = rms_norm_fp16(kv_a[:, : self.kv_rank].contiguous(), self.kv_a_layernorm, self.eps)
-        b_kpe = rope_interleaved_fp16(kv_a[:, self.kv_rank :].contiguous(), rpos, self.inv_freq)
+        b_ckv = rms_norm_fp16(qkvg[:, o1:o2], self.kv_a_layernorm, self.eps)
+        b_kpe = rope_interleaved_fp16(qkvg[:, o2:o3], rpos, self.inv_freq)
+        gate = qkvg[:, o3:o4]
 
         ckv_pages, kpe_pages, _, _ = self.pool.indexed_planes(self.target_layer_idx)
         o_lat = dfly_paged_mla_flash_attn(
@@ -122,16 +129,14 @@ class PreparedDFlyBlock:
             page_tables, snap, starts, active, self.sm_scale, width,
         )
         o_unfolded = torch.bmm(o_lat.transpose(0, 1).contiguous(), self.w_uv).transpose(0, 1).reshape(t_len, self.local_heads * self.vd)
-        o_gated = gate_mul_fp16(o_unfolded, F.linear(u, self.linear_gate))
+        o_gated = gate_mul_fp16(o_unfolded, gate)
         partial_a = F.linear(o_gated, self.o_proj)
         reduced_a = self.attn_reduce(partial_a.to(torch.bfloat16)) if self.sharded else partial_a
         h = h + rms_norm_fp32(reduced_a, self.post_proj_norm, self.eps)
 
-        # Dense SwiGLU MLP (no clamp, no post_norm)
+        # Dense SwiGLU MLP (packed [gate, up] + fused Triton SwiGLU)
         u_m = rms_norm_fp16(h, self.post_attention_layernorm, self.eps)
-        g = F.linear(u_m, self.mlp_gate)
-        up = F.linear(u_m, self.mlp_up)
-        act = F.silu(g.float()).to(torch.float16) * up
+        act = silu_mul_packed_fp16(F.linear(u_m, self.mlp_gu))
         partial_m = F.linear(act, self.mlp_down)
         reduced_m = self.mlp_reduce(partial_m.to(torch.bfloat16)) if self.sharded else partial_m
         return h + reduced_m.float()
@@ -228,19 +233,25 @@ class PreparedDFly2:
 
         return rms_norm_fp16(h, self.dfly.final_norm, self.eps).view(B, W, self.config.hidden)
 
-    def correction_logits(self, z_col: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:
-        """One autoregressive correction + shared FP32 lm_head step -> logits (B, V) FP32."""
+    def prepare_correction(self, z: torch.Tensor) -> torch.Tensor:
+        """Batched pre-projection of z[:, 1:] for all w-1 autoregressive correction steps -> (B, W-1, 2*H) FP16."""
+        B, W, D = z.shape
+        z_tail = z[:, 1:].reshape(B * (W - 1), D)
+        h_norm = rms_norm_fp16(z_tail, self.dfly.corr_hidden_norm, self.eps)
+        return F.linear(h_norm, self.dfly.corr_h_gu).view(B, W - 1, -1)
+
+    def correction_logits_fast(self, z_col: torch.Tensor, h_gu: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:
+        """One pre-split autoregressive correction + shared FP32 lm_head step -> logits (B, V) FP32."""
         prev_safe = prev_tokens.clamp(0, self.config.vocab_size - 1).to(torch.int64)
         prev_emb = self.weights.embedding.index_select(0, prev_safe).to(torch.float16)
-        v = torch.cat(
-            (
-                rms_norm_fp16(z_col.contiguous(), self.dfly.corr_hidden_norm, self.eps),
-                rms_norm_fp16(prev_emb, self.dfly.corr_embed_norm, self.eps),
-            ),
-            dim=-1,
-        )
-        g = F.linear(v, self.dfly.corr_gate)
-        u = F.linear(v, self.dfly.corr_up)
-        act = F.silu(g.float()).to(torch.float16) * u
+        e_norm = rms_norm_fp16(prev_emb, self.dfly.corr_embed_norm, self.eps)
+        e_gu = F.linear(e_norm, self.dfly.corr_e_gu)
+        act = dfly_corr_act_fp16(h_gu, e_gu)
         c = z_col.float() + F.linear(act, self.dfly.corr_down).float()
         return self.head(c)
+
+    def correction_logits(self, z_col: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:
+        """Compatibility wrapper for standalone correction step -> logits (B, V) FP32."""
+        h_norm = rms_norm_fp16(z_col.contiguous(), self.dfly.corr_hidden_norm, self.eps)
+        h_gu = F.linear(h_norm, self.dfly.corr_h_gu)
+        return self.correction_logits_fast(z_col, h_gu, prev_tokens)

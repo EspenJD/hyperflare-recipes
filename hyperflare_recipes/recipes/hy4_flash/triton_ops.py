@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused SM120 Triton kernels for Hy4-flash (iHC, RMSNorm, RoPE, Sliding/DSA FlashMLA)."""
+"""Fused SM120 Triton kernels for Hy4-flash (iHC, RMSNorm, RoPE, Engram, SwiGLU, Sliding/DSA FlashMLA)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 _MATH = dict(enable_fp_fusion=False)
+_BF16_EPS = float(torch.finfo(torch.float32).eps)  # 1.192e-7 — exact PyTorch F.rms_norm(bf16, eps=None)
 
 
 # ---------------------------------------------------------------------------
-# 1. RMSNorm (FP32 variance, BF16/FP32 weight -> FP16 or FP32 output)
+# 1. RMSNorm (FP32 variance, BF16/FP32 weight -> FP16 or FP32 output, strided-row safe)
 # ---------------------------------------------------------------------------
 
 @triton.jit
@@ -36,9 +37,16 @@ def _rms_norm_kernel(
         tl.store(out_ptr + r * so + offs, y, mask=m)
 
 
-def rms_norm_fp16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def _as_2d_row_strided(x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
     orig_shape = x.shape
-    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    D = orig_shape[-1]
+    if x.ndim == 2 and x.stride(-1) == 1:
+        return x, orig_shape
+    return x.reshape(-1, D).contiguous(), orig_shape
+
+
+def rms_norm_fp16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x2, orig_shape = _as_2d_row_strided(x)
     R, D = x2.shape
     out = torch.empty((R, D), dtype=torch.float16, device=x.device)
     BLOCK = triton.next_power_of_2(D)
@@ -52,8 +60,7 @@ def rms_norm_fp16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
 
 
 def rms_norm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    orig_shape = x.shape
-    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    x2, orig_shape = _as_2d_row_strided(x)
     R, D = x2.shape
     out = torch.empty((R, D), dtype=torch.float32, device=x.device)
     BLOCK = triton.next_power_of_2(D)
@@ -67,7 +74,7 @@ def rms_norm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
 
 
 # ---------------------------------------------------------------------------
-# 2. Fused 4-stream iHC pre-mix + RMSNorm, iHC post-apply, and HyperHead
+# 2. Fused 4-stream iHC pre-mix + RMSNorm (Split-L for decode/verify!), iHC apply, HyperHead
 # ---------------------------------------------------------------------------
 
 @triton.jit
@@ -89,6 +96,24 @@ def _ihc_ms_linear_kernel(x_ptr, fn_ptr, ms_ptr, raw_ptr, L: tl.constexpr, SL: t
         dots += tl.sum(w * x[None, :], axis=1)
     tl.store(ms_ptr + r, ss / L)
     tl.store(raw_ptr + r * NO + j, dots)
+
+
+@triton.jit
+def _ihc_ms_linear_split_kernel(
+    x_ptr, fn_ptr, ss_part_ptr, dots_part_ptr,
+    L: tl.constexpr, CHUNK: tl.constexpr, SPLIT_L: tl.constexpr, NO: tl.constexpr,
+):
+    """Deterministic split-L partial sum of x^2 and fn @ x (zero atomics, 24x SM parallelism for R=1..32)."""
+    r = tl.program_id(0).to(tl.int64)
+    s = tl.program_id(1).to(tl.int64)
+    j = tl.arange(0, NO)
+    offs = s * CHUNK + tl.arange(0, CHUNK)
+    x = tl.load(x_ptr + r * L + offs)
+    w = tl.load(fn_ptr + j[:, None] * L + offs[None, :])
+    ss = tl.sum(x * x, axis=0)
+    dots = tl.sum(w * x[None, :], axis=1)
+    tl.store(ss_part_ptr + r * SPLIT_L + s, ss)
+    tl.store(dots_part_ptr + (r * SPLIT_L + s) * NO + j, dots)
 
 
 @triton.jit
@@ -114,7 +139,45 @@ def _ihc_mix_norm_kernel(
         v = pre * tl.load(s_ptr + (r * H + h) * D + offs, mask=m, other=0.0)
         acc = v if h == 0 else acc + v
 
-    # Fused RMSNorm(acc, ln_w, rms_eps) -> FP16
+    ms_y = tl.sum(acc * acc, axis=0) / D
+    inv_y = libdevice.rsqrt(ms_y + rms_eps)
+    w = tl.load(ln_w_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + r * D + offs, (acc * inv_y * w).to(tl.float16), mask=m)
+
+
+@triton.jit
+def _ihc_mix_norm_split_kernel(
+    ss_part_ptr, dots_part_ptr, s_ptr, scale_ptr, base_ptr, ln_w_ptr, post_ptr, out_ptr,
+    rms_eps, hc_eps, mag,
+    L: tl.constexpr, D: tl.constexpr, H: tl.constexpr, SPLIT_L: tl.constexpr, BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    ss = 0.0
+    for s in tl.static_range(SPLIT_L):
+        ss += tl.load(ss_part_ptr + r * SPLIT_L + s)
+    inv = libdevice.rsqrt(ss / L + rms_eps)
+    s0 = tl.load(scale_ptr)
+    s1 = tl.load(scale_ptr + 1)
+
+    hh = tl.arange(0, H)
+    raw_post = tl.zeros((H,), tl.float32)
+    for s in tl.static_range(SPLIT_L):
+        raw_post += tl.load(dots_part_ptr + (r * SPLIT_L + s) * (2 * H) + H + hh)
+    t_post = raw_post * inv * s1 + tl.load(base_ptr + H + hh)
+    tl.store(post_ptr + r * H + hh, mag * _sigmoid(t_post) + hc_eps)
+
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for h in tl.static_range(H):
+        raw_h = 0.0
+        for s in tl.static_range(SPLIT_L):
+            raw_h += tl.load(dots_part_ptr + (r * SPLIT_L + s) * (2 * H) + h)
+        t_pre = raw_h * inv * s0 + tl.load(base_ptr + h)
+        pre = _sigmoid(t_pre) + hc_eps
+        v = pre * tl.load(s_ptr + (r * H + h) * D + offs, mask=m, other=0.0)
+        acc = v if h == 0 else acc + v
+
     ms_y = tl.sum(acc * acc, axis=0) / D
     inv_y = libdevice.rsqrt(ms_y + rms_eps)
     w = tl.load(ln_w_ptr + offs, mask=m, other=0.0).to(tl.float32)
@@ -136,18 +199,33 @@ def ihc_pre_norm(
     L = H * D
     NO = 2 * H
     flat = streams.contiguous().view(R, L)
-    ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
-    raw = torch.empty((R, NO), dtype=torch.float32, device=streams.device)
     post = torch.empty((R, H), dtype=torch.float32, device=streams.device)
     out = torch.empty((R, D), dtype=torch.float16, device=streams.device)
     BLOCK = triton.next_power_of_2(D)
     with torch.cuda.device(streams.device):
-        _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=256, NO=NO, num_warps=4, **_MATH)
-        _ihc_mix_norm_kernel[(R,)](
-            ms, raw, flat, scale, base, ln_weight, post, out,
-            rms_eps, hc_eps, magnitude,
-            D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
-        )
+        if R <= 32 and L % 24 == 0:
+            SPLIT_L = 24
+            CHUNK = L // SPLIT_L  # 512 for L=12288
+            ss_part = torch.empty((R, SPLIT_L), dtype=torch.float32, device=streams.device)
+            dots_part = torch.empty((R, SPLIT_L, NO), dtype=torch.float32, device=streams.device)
+            _ihc_ms_linear_split_kernel[(R, SPLIT_L)](
+                flat, fn, ss_part, dots_part,
+                L=L, CHUNK=CHUNK, SPLIT_L=SPLIT_L, NO=NO, num_warps=4, **_MATH,
+            )
+            _ihc_mix_norm_split_kernel[(R,)](
+                ss_part, dots_part, flat, scale, base, ln_weight, post, out,
+                rms_eps, hc_eps, magnitude,
+                L=L, D=D, H=H, SPLIT_L=SPLIT_L, BLOCK=BLOCK, num_warps=8, **_MATH,
+            )
+        else:
+            ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
+            raw = torch.empty((R, NO), dtype=torch.float32, device=streams.device)
+            _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=256, NO=NO, num_warps=4, **_MATH)
+            _ihc_mix_norm_kernel[(R,)](
+                ms, raw, flat, scale, base, ln_weight, post, out,
+                rms_eps, hc_eps, magnitude,
+                D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
+            )
     return post, out
 
 
@@ -170,7 +248,7 @@ def _ihc_apply_kernel(
 def ihc_apply_add(streams: torch.Tensor, y: torch.Tensor, post: torch.Tensor) -> torch.Tensor:
     R, H, D = streams.shape
     out = torch.empty_like(streams)
-    BD = 1024
+    BD = 256 if R <= 32 else 1024
     with torch.cuda.device(streams.device):
         _ihc_apply_kernel[(R, triton.cdiv(D, BD))](
             streams, y, post, out, D=D, H=H, BD=BD, num_warps=4, **_MATH,
@@ -201,6 +279,35 @@ def _hyper_head_norm_kernel(
     tl.store(out_ptr + r * D + offs, (acc * inv_y * w).to(tl.bfloat16), mask=m)
 
 
+@triton.jit
+def _hyper_head_norm_split_kernel(
+    ss_part_ptr, dots_part_ptr, s_ptr, scale_ptr, base_ptr, norm_w_ptr, out_ptr,
+    rms_eps, hc_eps,
+    L: tl.constexpr, D: tl.constexpr, H: tl.constexpr, SPLIT_L: tl.constexpr, BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    ss = 0.0
+    for s in tl.static_range(SPLIT_L):
+        ss += tl.load(ss_part_ptr + r * SPLIT_L + s)
+    inv = libdevice.rsqrt(ss / L + rms_eps)
+    sc = tl.load(scale_ptr)
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for h in tl.static_range(H):
+        raw_h = 0.0
+        for s in tl.static_range(SPLIT_L):
+            raw_h += tl.load(dots_part_ptr + (r * SPLIT_L + s) * H + h)
+        t = raw_h * inv * sc + tl.load(base_ptr + h)
+        pre = _sigmoid(t) + hc_eps
+        v = pre * tl.load(s_ptr + (r * H + h) * D + offs, mask=m, other=0.0)
+        acc = v if h == 0 else acc + v
+    ms_y = tl.sum(acc * acc, axis=0) / D
+    inv_y = libdevice.rsqrt(ms_y + rms_eps)
+    w = tl.load(norm_w_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + r * D + offs, (acc * inv_y * w).to(tl.bfloat16), mask=m)
+
+
 def hyper_head_collapse_norm(
     streams: torch.Tensor,
     fn: torch.Tensor,
@@ -214,21 +321,35 @@ def hyper_head_collapse_norm(
     R, H, D = streams.shape
     L = H * D
     flat = streams.contiguous().view(R, L)
-    ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
-    raw = torch.empty((R, H), dtype=torch.float32, device=streams.device)
     out = torch.empty((R, D), dtype=torch.bfloat16, device=streams.device)
     BLOCK = triton.next_power_of_2(D)
     with torch.cuda.device(streams.device):
-        _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=256, NO=H, num_warps=4, **_MATH)
-        _hyper_head_norm_kernel[(R,)](
-            ms, raw, flat, scale, base, norm_weight, out,
-            rms_eps, hc_eps, D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
-        )
+        if R <= 32 and L % 24 == 0:
+            SPLIT_L = 24
+            CHUNK = L // SPLIT_L
+            ss_part = torch.empty((R, SPLIT_L), dtype=torch.float32, device=streams.device)
+            dots_part = torch.empty((R, SPLIT_L, H), dtype=torch.float32, device=streams.device)
+            _ihc_ms_linear_split_kernel[(R, SPLIT_L)](
+                flat, fn, ss_part, dots_part,
+                L=L, CHUNK=CHUNK, SPLIT_L=SPLIT_L, NO=H, num_warps=4, **_MATH,
+            )
+            _hyper_head_norm_split_kernel[(R,)](
+                ss_part, dots_part, flat, scale, base, norm_weight, out,
+                rms_eps, hc_eps, L=L, D=D, H=H, SPLIT_L=SPLIT_L, BLOCK=BLOCK, num_warps=8, **_MATH,
+            )
+        else:
+            ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
+            raw = torch.empty((R, H), dtype=torch.float32, device=streams.device)
+            _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=256, NO=H, num_warps=4, **_MATH)
+            _hyper_head_norm_kernel[(R,)](
+                ms, raw, flat, scale, base, norm_weight, out,
+                rms_eps, hc_eps, D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
+            )
     return out
 
 
 # ---------------------------------------------------------------------------
-# 3. RoPE (interleaved, BF16-rounded cos/sin) and GateMul
+# 3. RoPE (interleaved, BF16-rounded cos/sin), GateMul, Fused SwiGLU & DFly2 Corr
 # ---------------------------------------------------------------------------
 
 @triton.jit
@@ -288,20 +409,199 @@ def rope_tail_fp16(x: torch.Tensor, pos: torch.Tensor, inv_freq: torch.Tensor, r
 
 
 @triton.jit
-def _gate_mul_kernel(o_ptr, g_ptr, out_ptr, n, BLOCK: tl.constexpr):
-    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    m = i < n
-    g = tl.load(g_ptr + i, mask=m, other=0.0).to(tl.float32)
-    sg = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))
-    o = tl.load(o_ptr + i, mask=m, other=0.0).to(tl.float32)
-    tl.store(out_ptr + i, (o * sg).to(tl.float16), mask=m)
+def _gate_mul_2d_kernel(o_ptr, g_ptr, out_ptr, so, sg, N, BLOCK: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = c < N
+    g = tl.load(g_ptr + r * sg + c, mask=m, other=0.0).to(tl.float32)
+    sg_v = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))
+    o = tl.load(o_ptr + r * so + c, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + r * N + c, (o * sg_v).to(tl.float16), mask=m)
 
 
 def gate_mul_fp16(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(o)
-    n = o.numel()
+    """Strided-row safe o * sigmoid(gate) in FP32 -> FP16."""
+    R, N = o.shape
+    out = torch.empty((R, N), dtype=torch.float16, device=o.device)
+    BLOCK = 512 if R <= 32 else 1024
     with torch.cuda.device(o.device):
-        _gate_mul_kernel[(triton.cdiv(n, 1024),)](o, gate, out, n, BLOCK=1024, **_MATH)
+        _gate_mul_2d_kernel[(R, triton.cdiv(N, BLOCK))](
+            o, gate, out, o.stride(0), gate.stride(0), N, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return out
+
+
+@triton.jit
+def _silu_mul_packed_kernel(gu_ptr, out_ptr, sgu, I, BLOCK: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = c < I
+    g = tl.load(gu_ptr + r * sgu + c, mask=m, other=0.0).to(tl.float32)
+    u = tl.load(gu_ptr + r * sgu + I + c, mask=m, other=0.0)
+    sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+    tl.store(out_ptr + r * I + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+
+
+def silu_mul_packed_fp16(gu: torch.Tensor) -> torch.Tensor:
+    """Fused SwiGLU on packed [gate, up] (R, 2*I) FP16 (strided-row safe) -> (R, I) FP16."""
+    R, two_I = gu.shape
+    I = two_I // 2
+    out = torch.empty((R, I), dtype=torch.float16, device=gu.device)
+    BLOCK = 256 if R <= 32 else 512
+    with torch.cuda.device(gu.device):
+        _silu_mul_packed_kernel[(R, triton.cdiv(I, BLOCK))](
+            gu, out, gu.stride(0), I, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return out
+
+
+@triton.jit
+def _dfly_corr_act_kernel(h_ptr, e_ptr, out_ptr, sh, se, I, BLOCK: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = c < I
+    hg = tl.load(h_ptr + r * sh + c, mask=m, other=0.0).to(tl.float32)
+    eg = tl.load(e_ptr + r * se + c, mask=m, other=0.0).to(tl.float32)
+    hu = tl.load(h_ptr + r * sh + I + c, mask=m, other=0.0).to(tl.float32)
+    eu = tl.load(e_ptr + r * se + I + c, mask=m, other=0.0).to(tl.float32)
+    g = (hg + eg).to(tl.float16).to(tl.float32)
+    u = (hu + eu).to(tl.float16)
+    sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+    tl.store(out_ptr + r * I + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+
+
+def dfly_corr_act_fp16(h_gu: torch.Tensor, e_gu: torch.Tensor) -> torch.Tensor:
+    """Fused DFly2 pre-split correction SwiGLU: silu(h_g + e_g) * (h_u + e_u) -> (B, I) FP16."""
+    R, two_I = h_gu.shape
+    I = two_I // 2
+    out = torch.empty((R, I), dtype=torch.float16, device=h_gu.device)
+    BLOCK = 256
+    with torch.cuda.device(h_gu.device):
+        _dfly_corr_act_kernel[(R, triton.cdiv(I, BLOCK))](
+            h_gu, e_gu, out, h_gu.stride(0), e_gu.stride(0), I, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3b. Fused Engram FP8 Unpack+RMSNorm & 4-Stream Gated Residual Add (exact BF16 eps)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _engram_unpack_rms_norm_kernel(
+    codes_ptr, scales_ptr, w_ptr, out_ptr,
+    sc_row, ss_row, sw_h,
+    H_L: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr, eps,
+):
+    row = tl.program_id(0).to(tl.int64)  # t * H_L + h
+    h = row % H_L
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    c = tl.load(codes_ptr + row * sc_row + offs, mask=m, other=0.0).to(tl.bfloat16)
+    sc = tl.load(scales_ptr + row * ss_row).to(tl.bfloat16)
+    x = (c.to(tl.float32) * sc.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    ms = tl.sum(x * x, axis=0) / D
+    inv = libdevice.rsqrt(ms + eps)
+    w = tl.load(w_ptr + h * sw_h + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * D + offs, (x * inv * w).to(tl.bfloat16), mask=m)
+
+
+def engram_unpack_rms_norm_bf16(
+    packed: torch.Tensor,
+    head_norm: torch.Tensor,
+    t_len: int,
+    local_heads: int,
+) -> torch.Tensor:
+    """Single-kernel FP8+BF16 dequant + per-head RMSNorm (exact BF16 eps) -> (T, local_heads*D) BF16."""
+    d = head_norm.shape[-1]
+    codes = packed[:, :d].view(torch.float8_e4m3fn)
+    scales = packed.view(torch.bfloat16)[:, d // 2]
+    out = torch.empty((t_len * local_heads, d), dtype=torch.bfloat16, device=packed.device)
+    BLOCK = triton.next_power_of_2(d)
+    with torch.cuda.device(packed.device):
+        _engram_unpack_rms_norm_kernel[(t_len * local_heads,)](
+            codes, scales, head_norm, out,
+            codes.stride(0), scales.stride(0), head_norm.stride(0),
+            H_L=local_heads, D=d, BLOCK=BLOCK, eps=_BF16_EPS,
+            num_warps=2, **_MATH,
+        )
+    return out.view(t_len, local_heads * d)
+
+
+@triton.jit
+def _engram_gate_add_kernel(
+    streams_ptr, vk_ptr, pre_gamma_ptr, nk_ptr, nq_ptr, hc_scale_ptr,
+    tok0_ptr, out_ptr,
+    m0: tl.constexpr, m1: tl.constexpr, m2: tl.constexpr,
+    H: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr,
+    inv_sqrt_d, eps,
+):
+    """Fused Engram value norm + 4-stream key/query RMSNorm + gated residual add -> FP32."""
+    t = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+
+    tok = tl.load(tok0_ptr + t).to(tl.int64)
+    masked = (tok == m0) | (tok == m1) | (tok == m2)
+    if masked:
+        for h in tl.static_range(H):
+            sv = tl.load(streams_ptr + (t * H + h) * D + offs, mask=m, other=0.0)
+            tl.store(out_ptr + (t * H + h) * D + offs, sv, mask=m)
+        return
+
+    # main = (pre_gamma * rms_norm_bf16(val, None)).to(bf16)
+    val = tl.load(vk_ptr + (t * (H + 1) + 0) * D + offs, mask=m, other=0.0).to(tl.float32)
+    inv_v = libdevice.rsqrt(tl.sum(val * val, axis=0) / D + eps)
+    pg = tl.load(pre_gamma_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    main = ((val * inv_v).to(tl.bfloat16).to(tl.float32) * pg).to(tl.bfloat16).to(tl.float32)
+
+    for h in tl.static_range(H):
+        k_raw = tl.load(vk_ptr + (t * (H + 1) + 1 + h) * D + offs, mask=m, other=0.0).to(tl.float32)
+        inv_k = libdevice.rsqrt(tl.sum(k_raw * k_raw, axis=0) / D + eps)
+        wk = tl.load(nk_ptr + h * D + offs, mask=m, other=0.0).to(tl.float32)
+        key = (k_raw * inv_k * wk).to(tl.bfloat16).to(tl.float32)
+
+        sv = tl.load(streams_ptr + (t * H + h) * D + offs, mask=m, other=0.0)
+        q_raw = sv.to(tl.bfloat16).to(tl.float32)
+        inv_q = libdevice.rsqrt(tl.sum(q_raw * q_raw, axis=0) / D + eps)
+        wq = tl.load(nq_ptr + h * D + offs, mask=m, other=0.0).to(tl.float32)
+        q = (q_raw * inv_q * wq).to(tl.bfloat16).to(tl.float32)
+
+        # Exact BF16 product sum -> scalar gate
+        g = tl.sum((key * q).to(tl.bfloat16).to(tl.float32), axis=0) * inv_sqrt_d
+        g_bf = g.to(tl.bfloat16).to(tl.float32)
+        sgn = tl.where(g_bf > 0.0, 1.0, tl.where(g_bf < 0.0, -1.0, 0.0))
+        g_act = _sigmoid(tl.sqrt(tl.maximum(tl.abs(g_bf), 1e-6)) * sgn).to(tl.bfloat16).to(tl.float32)
+
+        hcs = tl.load(hc_scale_ptr + h * D + offs, mask=m, other=0.0).to(tl.float32)
+        term1 = (g_act * main).to(tl.bfloat16).to(tl.float32)
+        term2 = (hcs * main).to(tl.bfloat16).to(tl.float32)
+        delta = (term1 + term2).to(tl.bfloat16).to(tl.float32)
+        tl.store(out_ptr + (t * H + h) * D + offs, sv + delta, mask=m)
+
+
+def engram_gate_add_fp32(
+    streams: torch.Tensor,
+    vk: torch.Tensor,
+    pre_gamma: torch.Tensor,
+    norm_key: torch.Tensor,
+    norm_query: torch.Tensor,
+    hc_scale: torch.Tensor,
+    tok0: torch.Tensor,
+    masked_ids: tuple[int, int, int],
+) -> torch.Tensor:
+    """Single-kernel Engram value norm + 4-stream key/query gate + FP32 stream residual add."""
+    T, H, D = streams.shape
+    out = torch.empty_like(streams)
+    BLOCK = triton.next_power_of_2(D)
+    with torch.cuda.device(streams.device):
+        _engram_gate_add_kernel[(T,)](
+            streams, vk.contiguous(), pre_gamma, norm_key, norm_query, hc_scale,
+            tok0.contiguous(), out,
+            m0=int(masked_ids[0]), m1=int(masked_ids[1]), m2=int(masked_ids[2]),
+            H=H, D=D, BLOCK=BLOCK, inv_sqrt_d=D ** -0.5, eps=_BF16_EPS,
+            num_warps=8, **_MATH,
+        )
     return out
 
 
@@ -365,10 +665,7 @@ def _sliding_mla_split_kernel(
     SPLIT_K: tl.constexpr,
     HAS_CHUNK_KEYS: tl.constexpr,
 ):
-    """Fused FlashMLA over sliding window [max(0, pos-(W-1)), pos].
-    Keys < req_start are read from win_ckv/win_kpe (zero copy!).
-    Keys >= req_start (when HAS_CHUNK_KEYS=True) are read from current ckv/kpe tensor!
-    """
+    """Fused FlashMLA over sliding window [max(0, pos-(W-1)), pos] (decode & verify)."""
     t = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
     sp = tl.program_id(2)
@@ -390,9 +687,8 @@ def _sliding_mla_split_kernel(
     req_start = tl.load(starts_ptr + req).to(tl.int64)
 
     win_lo = tl.maximum(pos - (W - 1), 0)
-    win_len = pos - win_lo + 1  # 1..W
+    win_len = pos - win_lo + 1
 
-    # Partition [0, win_len) across SPLIT_K splits in BK-aligned tiles
     total_tiles = tl.cdiv(win_len, BK)
     tiles_per_sp = tl.cdiv(total_tiles, SPLIT_K)
     tile_lo = sp * tiles_per_sp
@@ -451,16 +747,112 @@ def _sliding_mla_split_kernel(
 
 
 @triton.jit
+def _sliding_mla_prefill_direct_kernel(
+    ql_ptr, qp_ptr, ckv_ptr, kpe_ptr,
+    win_ckv_ptr, win_kpe_ptr, sinks_ptr,
+    rows_ptr, starts_ptr, qstart_ptr, req_ptr, pos_ptr, live_ptr,
+    out_ptr,
+    sql_t, sql_h, sqp_t, sqp_h,
+    sout_t, sout_h,
+    wc_s0, wc_s1, wp_s0, wp_s1,
+    sm_scale,
+    H: tl.constexpr, W: tl.constexpr,
+    D_C: tl.constexpr, D_R: tl.constexpr,
+    BH: tl.constexpr, BK: tl.constexpr,
+    HAS_CHUNK_KEYS: tl.constexpr,
+):
+    """Direct-sink BH=32 prefill FlashMLA: zero acc/lse buffer, zero combine kernel, branch-split ring/chunk."""
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+
+    h_offs = hb * BH + tl.arange(0, BH)
+    hm = h_offs < H
+    dc = tl.arange(0, D_C)
+    dr = tl.arange(0, D_R)
+
+    if tl.load(live_ptr + t) == 0:
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], tl.zeros((BH, D_C), tl.float16), mask=hm[:, None])
+        return
+
+    req = tl.load(req_ptr + t).to(tl.int64)
+    row = tl.load(rows_ptr + req).to(tl.int64)
+    pos = tl.load(pos_ptr + t).to(tl.int64)
+    req_start = tl.load(starts_ptr + req).to(tl.int64)
+    req_base = tl.load(qstart_ptr + req).to(tl.int64)
+
+    win_lo = tl.maximum(pos - (W - 1), 0)
+    win_len = pos - win_lo + 1
+    total_tiles = tl.cdiv(win_len, BK)
+
+    q_lat = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc[None, :], mask=hm[:, None], other=0.0)
+    q_pe = tl.load(qp_ptr + t * sqp_t + h_offs[:, None] * sqp_h + dr[None, :], mask=hm[:, None], other=0.0)
+
+    # Exact online-softmax sink folding: initialize m_i = sink, l_i = 1.0, acc = 0.0
+    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32)
+    l_i = tl.full((BH,), 1.0, tl.float32)
+    acc = tl.zeros((BH, D_C), tl.float32)
+
+    for tile in range(0, total_tiles):
+        k_rel = tile * BK + tl.arange(0, BK)
+        km = k_rel < win_len
+        kp_tile_lo = win_lo + tile * BK
+        kp_tile_hi = kp_tile_lo + BK - 1
+        kp = win_lo + k_rel
+
+        if HAS_CHUNK_KEYS:
+            if kp_tile_lo >= req_start:
+                c_idx = tl.where(km, req_base + (kp - req_start), 0)
+                kc = tl.load(ckv_ptr + c_idx[:, None] * D_C + dc[None, :], mask=km[:, None], other=0.0)
+                kr = tl.load(kpe_ptr + c_idx[:, None] * D_R + dr[None, :], mask=km[:, None], other=0.0)
+            elif kp_tile_hi < req_start:
+                safe_kp = tl.where(km, kp, 0)
+                slot = safe_kp % W
+                kc = tl.load(win_ckv_ptr + row * wc_s0 + slot[:, None] * wc_s1 + dc[None, :], mask=km[:, None], other=0.0)
+                kr = tl.load(win_kpe_ptr + row * wp_s0 + slot[:, None] * wp_s1 + dr[None, :], mask=km[:, None], other=0.0)
+            else:
+                safe_kp = tl.where(km, kp, 0)
+                slot = safe_kp % W
+                in_chunk = km & (kp >= req_start)
+                c_idx = tl.where(in_chunk, req_base + (kp - req_start), 0)
+                kc_ring = tl.load(win_ckv_ptr + row * wc_s0 + slot[:, None] * wc_s1 + dc[None, :], mask=km[:, None] & (~in_chunk[:, None]), other=0.0)
+                kc_cur = tl.load(ckv_ptr + c_idx[:, None] * D_C + dc[None, :], mask=in_chunk[:, None], other=0.0)
+                kc = tl.where(in_chunk[:, None], kc_cur, kc_ring)
+                kr_ring = tl.load(win_kpe_ptr + row * wp_s0 + slot[:, None] * wp_s1 + dr[None, :], mask=km[:, None] & (~in_chunk[:, None]), other=0.0)
+                kr_cur = tl.load(kpe_ptr + c_idx[:, None] * D_R + dr[None, :], mask=in_chunk[:, None], other=0.0)
+                kr = tl.where(in_chunk[:, None], kr_cur, kr_ring)
+        else:
+            safe_kp = tl.where(km, kp, 0)
+            slot = safe_kp % W
+            kc = tl.load(win_ckv_ptr + row * wc_s0 + slot[:, None] * wc_s1 + dc[None, :], mask=km[:, None], other=0.0)
+            kr = tl.load(win_kpe_ptr + row * wp_s0 + slot[:, None] * wp_s1 + dr[None, :], mask=km[:, None], other=0.0)
+
+        sc = (tl.dot(q_lat, tl.trans(kc), out_dtype=tl.float32) + tl.dot(q_pe, tl.trans(kr), out_dtype=tl.float32)) * sm_scale
+        sc = tl.where(km[None, :], sc, float("-inf"))
+
+        m_blk = tl.max(sc, axis=1)
+        m_new = tl.maximum(m_i, m_blk)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(sc - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), kc, out_dtype=tl.float32)
+        m_i = m_new
+
+    out = (acc / l_i[:, None]).to(tl.float16)
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], out, mask=hm[:, None])
+
+
+@triton.jit
 def _mla_combine_sinks_kernel(
     acc_ptr, lse_ptr, sinks_ptr, live_ptr, out_ptr,
+    sout_t, sout_h,
     H: tl.constexpr, D_C: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    """Combine SPLIT_K partials + learnable attention sink into FP16 output (T, H, D_C)."""
+    """Combine SPLIT_K partials + learnable attention sink into strided FP16 output."""
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
     dc = tl.arange(0, D_C)
     if tl.load(live_ptr + t) == 0:
-        tl.store(out_ptr + (t * H + h) * D_C + dc, tl.zeros((D_C,), tl.float16))
+        tl.store(out_ptr + t * sout_t + h * sout_h + dc, tl.zeros((D_C,), tl.float16))
         return
 
     sink = tl.load(sinks_ptr + h).to(tl.float32)
@@ -478,7 +870,7 @@ def _mla_combine_sinks_kernel(
         v = tl.load(acc_ptr + (base + sp) * D_C + dc)
         acc += w * v
         denom += w
-    tl.store(out_ptr + (t * H + h) * D_C + dc, (acc / denom).to(tl.float16))
+    tl.store(out_ptr + t * sout_t + h * sout_h + dc, (acc / denom).to(tl.float16))
 
 
 def sliding_mla_flash_attn(
@@ -503,13 +895,36 @@ def sliding_mla_flash_attn(
     T, H, D_C = q_lat.shape
     D_R = q_pe.shape[-1]
     W = win_ckv.shape[1]
+    live_i8 = live.to(torch.int8)
+    out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
+    out = out_ht.transpose(0, 1)
+    if T >= 128:
+        BH = 16
+        BK = 32
+        with torch.cuda.device(q_lat.device):
+            _sliding_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
+                q_lat, q_pe, ckv, k_pe,
+                win_ckv, win_kpe, sinks,
+                state_rows, starts, query_start_loc, requests, pos, live_i8,
+                out,
+                q_lat.stride(0), q_lat.stride(1),
+                q_pe.stride(0), q_pe.stride(1),
+                out.stride(0), out.stride(1),
+                win_ckv.stride(0), win_ckv.stride(1),
+                win_kpe.stride(0), win_kpe.stride(1),
+                sm_scale,
+                H=H, W=W, D_C=D_C, D_R=D_R,
+                BH=BH, BK=BK,
+                HAS_CHUNK_KEYS=has_chunk_keys,
+                num_warps=8, num_stages=1,
+            )
+        return out
+
     BH = 16
     BK = 32
-    SPLIT_K = 8 if T <= 16 else (4 if T <= 64 else 1)
-    live_i8 = live.to(torch.int8)
+    SPLIT_K = 8 if T <= 16 else 4
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
-    out = torch.empty((T, H, D_C), dtype=torch.float16, device=q_lat.device)
     with torch.cuda.device(q_lat.device):
         _sliding_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
             q_lat, q_pe, ckv, k_pe,
@@ -528,6 +943,7 @@ def sliding_mla_flash_attn(
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_i8, out,
+            out.stride(0), out.stride(1),
             H=H, D_C=D_C, SPLIT_K=SPLIT_K, num_warps=4,
         )
     return out
@@ -627,9 +1043,7 @@ def _paged_indexer_scores_kernel(
     index_scale, max_pages, g_total,
     H_I: tl.constexpr, D_I: tl.constexpr, GPP: tl.constexpr, BG: tl.constexpr,
 ):
-    """Score groups [gb*BG .. gb*BG+BG) directly from kpool_pages via page_table.
-    Blocks beyond own_g write -inf immediately without touching kpool_pages!
-    """
+    """Score groups [gb*BG .. gb*BG+BG) directly from kpool_pages via page_table."""
     t = tl.program_id(0).to(tl.int64)
     gb = tl.program_id(1)
     g_offs = gb * BG + tl.arange(0, BG)
@@ -654,11 +1068,10 @@ def _paged_indexer_scores_kernel(
 
     di = tl.arange(0, D_I)
     hi = tl.arange(0, H_I)
-    kp = tl.load(kpool_ptr + flat_g[:, None] * D_I + di[None, :], mask=active_g[:, None], other=0.0)  # (BG, D_I) FP16
-    qi = tl.load(qi_ptr + t * sqi_t + hi[:, None] * sqi_h + di[None, :])  # (H_I, D_I) FP16
-    hw = tl.load(hw_ptr + t * shw_t + hi).to(tl.float32)  # (H_I,)
+    kp = tl.load(kpool_ptr + flat_g[:, None] * D_I + di[None, :], mask=active_g[:, None], other=0.0)
+    qi = tl.load(qi_ptr + t * sqi_t + hi[:, None] * sqi_h + di[None, :])
+    hw = tl.load(hw_ptr + t * shw_t + hi).to(tl.float32)
 
-    # dots: (H_I, BG) FP32
     dots = tl.dot(qi, tl.trans(kp), out_dtype=tl.float32) * index_scale
     dots = tl.maximum(dots, 0.0) * hw[:, None]
     sc = tl.sum(dots, axis=0)
@@ -751,7 +1164,7 @@ def _paged_dsa_mla_split_kernel(
     D_C: tl.constexpr, D_R: tl.constexpr,
     N_CAND: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    """Zero-copy FlashDSA-MLA directly over paged ckv/kpe using cand_pos (T, N_CAND)."""
+    """Zero-copy FlashDSA-MLA directly over paged ckv/kpe using cand_pos (decode & verify)."""
     t = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
     sp = tl.program_id(2)
@@ -784,7 +1197,6 @@ def _paged_dsa_mla_split_kernel(
         cm = c_idx < N_CAND
         cp = tl.load(cand_ptr + t * scand_t + c_idx, mask=cm, other=-1).to(tl.int64)
         valid = cm & (cp >= 0)
-        # Fast-skip completely empty candidate tiles (common for short sequences!)
         if tl.max(valid.to(tl.int32), axis=0) != 0:
             safe_cp = tl.where(valid, cp, 0)
             pidx = tl.minimum(safe_cp // PAGE_TOKENS, max_pages - 1)
@@ -813,6 +1225,67 @@ def _paged_dsa_mla_split_kernel(
     tl.store(acc_ptr + out_base[:, None] * D_C + dc[None, :], acc, mask=hm[:, None])
 
 
+@triton.jit
+def _paged_dsa_mla_prefill_direct_kernel(
+    ql_ptr, qp_ptr, ckv_pages_ptr, kpe_pages_ptr, sinks_ptr,
+    bt_ptr, cand_ptr, live_ptr, out_ptr,
+    sql_t, sql_h, sqp_t, sqp_h, sout_t, sout_h, sbt_t, scand_t,
+    sm_scale, max_pages,
+    H: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+    D_C: tl.constexpr, D_R: tl.constexpr,
+    N_CAND: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr,
+):
+    """Direct-sink BH=32 prefill FlashDSA-MLA: 2x fewer scattered KV loads, zero acc/lse buffer & combine."""
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+
+    h_offs = hb * BH + tl.arange(0, BH)
+    hm = h_offs < H
+    dc = tl.arange(0, D_C)
+    dr = tl.arange(0, D_R)
+
+    if tl.load(live_ptr + t) == 0:
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], tl.zeros((BH, D_C), tl.float16), mask=hm[:, None])
+        return
+
+    q_lat = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc[None, :], mask=hm[:, None], other=0.0)
+    q_pe = tl.load(qp_ptr + t * sqp_t + h_offs[:, None] * sqp_h + dr[None, :], mask=hm[:, None], other=0.0)
+
+    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32)
+    l_i = tl.full((BH,), 1.0, tl.float32)
+    acc = tl.zeros((BH, D_C), tl.float32)
+
+    total_tiles = tl.cdiv(N_CAND, BK)
+    for tile in range(0, total_tiles):
+        c_idx = tile * BK + tl.arange(0, BK)
+        cm = c_idx < N_CAND
+        cp = tl.load(cand_ptr + t * scand_t + c_idx, mask=cm, other=-1).to(tl.int64)
+        valid = cm & (cp >= 0)
+        if tl.max(valid.to(tl.int32), axis=0) != 0:
+            safe_cp = tl.where(valid, cp, 0)
+            pidx = tl.minimum(safe_cp // PAGE_TOKENS, max_pages - 1)
+            page = tl.load(bt_ptr + t * sbt_t + pidx, mask=valid, other=0).to(tl.int64)
+            page = tl.maximum(page, 0)
+            flat = page * PAGE_TOKENS + (safe_cp % PAGE_TOKENS)
+
+            kc = tl.load(ckv_pages_ptr + flat[:, None] * D_C + dc[None, :], mask=valid[:, None], other=0.0)
+            kr = tl.load(kpe_pages_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0.0)
+
+            sc = (tl.dot(q_lat, tl.trans(kc), out_dtype=tl.float32) + tl.dot(q_pe, tl.trans(kr), out_dtype=tl.float32)) * sm_scale
+            sc = tl.where(valid[None, :], sc, float("-inf"))
+
+            m_blk = tl.max(sc, axis=1)
+            m_new = tl.maximum(m_i, m_blk)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid[None, :], tl.exp(sc - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), kc, out_dtype=tl.float32)
+            m_i = m_new
+
+    out = (acc / l_i[:, None]).to(tl.float16)
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], out, mask=hm[:, None])
+
+
 def paged_dsa_mla_flash_attn(
     q_lat: torch.Tensor,
     q_pe: torch.Tensor,
@@ -827,13 +1300,33 @@ def paged_dsa_mla_flash_attn(
     T, H, D_C = q_lat.shape
     D_R = q_pe.shape[-1]
     N_CAND = cand_pos.shape[1]
+    live_i8 = live.to(torch.int8)
+    out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
+    out = out_ht.transpose(0, 1)
+    if T >= 128:
+        BH = 16
+        BK = 32
+        with torch.cuda.device(q_lat.device):
+            _paged_dsa_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
+                q_lat, q_pe, ckv_pages, kpe_pages, sinks,
+                tok_bt, cand_pos, live_i8, out,
+                q_lat.stride(0), q_lat.stride(1),
+                q_pe.stride(0), q_pe.stride(1),
+                out.stride(0), out.stride(1),
+                tok_bt.stride(0), cand_pos.stride(0),
+                sm_scale, tok_bt.shape[1],
+                H=H, PAGE_TOKENS=ckv_pages.shape[1],
+                D_C=D_C, D_R=D_R, N_CAND=N_CAND,
+                BH=BH, BK=BK,
+                num_warps=4, num_stages=1,
+            )
+        return out
+
     BH = 16
     BK = 32
-    SPLIT_K = 16 if T <= 16 else (4 if T <= 64 else 1)
-    live_i8 = live.to(torch.int8)
+    SPLIT_K = 16 if T <= 16 else 4
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
-    out = torch.empty((T, H, D_C), dtype=torch.float16, device=q_lat.device)
     with torch.cuda.device(q_lat.device):
         _paged_dsa_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
             q_lat, q_pe, ckv_pages, kpe_pages,
@@ -850,6 +1343,7 @@ def paged_dsa_mla_flash_attn(
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_i8, out,
+            out.stride(0), out.stride(1),
             H=H, D_C=D_C, SPLIT_K=SPLIT_K, num_warps=4,
         )
     return out
@@ -873,11 +1367,7 @@ def _dfly_paged_mla_split_kernel(
     D_C: tl.constexpr, D_R: tl.constexpr,
     K_SNAP: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    """Read-only FlashMLA for DFly2 block row (b, j):
-    - Splits 0..SPLIT_K-1 cover target paged KV at snaps[b, k] filtered to 0 <= pos < starts[b].
-    - Split 0 ALSO attends causally to private block_ckv[b, 0..j] / block_kpe[b, 0..j].
-    Zero writes to target KV cache!
-    """
+    """Read-only FlashMLA for DFly2 block row (b, j): target paged KV + private causal block."""
     t = tl.program_id(0).to(tl.int64)  # b * W + j
     hb = tl.program_id(1)
     sp = tl.program_id(2)
@@ -934,7 +1424,6 @@ def _dfly_paged_mla_split_kernel(
             acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), kc, out_dtype=tl.float32)
             m_i = m_new
 
-    # Split 0 adds causal self-attention over the private W block rows [0..j] (W <= 16 <= BK)
     if sp == 0:
         bj = tl.arange(0, BK)
         bm = bj <= j
@@ -984,7 +1473,8 @@ def dfly_paged_mla_flash_attn(
     live_tok = active.unsqueeze(1).expand(-1, width).reshape(-1).to(torch.int8)
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
-    out = torch.empty((T, H, D_C), dtype=torch.float16, device=q_lat.device)
+    out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
+    out = out_ht.transpose(0, 1)
     with torch.cuda.device(q_lat.device):
         _dfly_paged_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
             q_lat, q_pe, block_ckv, block_kpe,
@@ -1002,6 +1492,7 @@ def dfly_paged_mla_flash_attn(
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_tok, out,
+            out.stride(0), out.stride(1),
             H=H, D_C=D_C, SPLIT_K=SPLIT_K, num_warps=4,
         )
     return out
