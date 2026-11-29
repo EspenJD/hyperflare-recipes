@@ -203,24 +203,24 @@ def ihc_pre_norm(
     out = torch.empty((R, D), dtype=torch.float16, device=streams.device)
     BLOCK = triton.next_power_of_2(D)
     with torch.cuda.device(streams.device):
-        if R <= 32 and L % 24 == 0:
-            SPLIT_L = 24
-            CHUNK = L // SPLIT_L  # 512 for L=12288
+        if R <= 64 and L % 12 == 0:
+            SPLIT_L = 12
+            CHUNK = L // SPLIT_L  # 1024 for L=12288
             ss_part = torch.empty((R, SPLIT_L), dtype=torch.float32, device=streams.device)
             dots_part = torch.empty((R, SPLIT_L, NO), dtype=torch.float32, device=streams.device)
             _ihc_ms_linear_split_kernel[(R, SPLIT_L)](
                 flat, fn, ss_part, dots_part,
-                L=L, CHUNK=CHUNK, SPLIT_L=SPLIT_L, NO=NO, num_warps=4, **_MATH,
+                L=L, CHUNK=CHUNK, SPLIT_L=SPLIT_L, NO=NO, num_warps=8 if R >= 12 else 4, **_MATH,
             )
             _ihc_mix_norm_split_kernel[(R,)](
                 ss_part, dots_part, flat, scale, base, ln_weight, post, out,
                 rms_eps, hc_eps, magnitude,
-                L=L, D=D, H=H, SPLIT_L=SPLIT_L, BLOCK=BLOCK, num_warps=8, **_MATH,
+                L=L, D=D, H=H, SPLIT_L=SPLIT_L, BLOCK=BLOCK, num_warps=8 if R >= 32 else 4, **_MATH,
             )
         else:
             ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
             raw = torch.empty((R, NO), dtype=torch.float32, device=streams.device)
-            _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=256, NO=NO, num_warps=4, **_MATH)
+            _ihc_ms_linear_kernel[(R,)](flat, fn, ms, raw, L=L, SL=1024, NO=NO, num_warps=4, **_MATH)
             _ihc_mix_norm_kernel[(R,)](
                 ms, raw, flat, scale, base, ln_weight, post, out,
                 rms_eps, hc_eps, magnitude,
@@ -1323,13 +1323,13 @@ def paged_dsa_mla_flash_attn(
                 H=H, PAGE_TOKENS=ckv_pages.shape[1],
                 D_C=D_C, D_R=D_R, N_CAND=N_CAND,
                 BH=BH, BK=BK,
-                num_warps=4, num_stages=1,
+                num_warps=8, num_stages=3,
             )
         return out
 
     BH = 16
     BK = 32
-    SPLIT_K = 16 if T <= 16 else 4
+    SPLIT_K = 16
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
     with torch.cuda.device(q_lat.device):
@@ -1344,7 +1344,7 @@ def paged_dsa_mla_flash_attn(
             H=H, PAGE_TOKENS=ckv_pages.shape[1],
             D_C=D_C, D_R=D_R, N_CAND=N_CAND,
             BH=BH, BK=BK, SPLIT_K=SPLIT_K,
-            num_warps=4, num_stages=1,
+            num_warps=4, num_stages=3,
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_i8, out,
@@ -1473,7 +1473,8 @@ def dfly_paged_mla_flash_attn(
     K_SNAP = snaps.shape[1]
     BH = 16
     BK = 32
-    SPLIT_K = 8 if T <= 24 else 4
+    SPLIT_K = 32 if T <= 12 else 16
+    NS = 1 if T <= 12 else (3 if T <= 24 else 2)
     act_i8 = active.to(torch.int8)
     live_tok = active.unsqueeze(1).expand(-1, width).reshape(-1).to(torch.int8)
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
@@ -1493,7 +1494,7 @@ def dfly_paged_mla_flash_attn(
             W=width, H=H, PAGE_TOKENS=ckv_pages.shape[1],
             D_C=D_C, D_R=D_R, K_SNAP=K_SNAP,
             BH=BH, BK=BK, SPLIT_K=SPLIT_K,
-            num_warps=4, num_stages=1,
+            num_warps=4, num_stages=NS,
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_tok, out,

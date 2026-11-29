@@ -37,6 +37,7 @@ from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
@@ -538,7 +539,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             close_resources.append(res)
 
     return PreparedModel(
-        rebuild_weights={},
+        rebuild_weights=declare_weights(
+            weights,
+            components=("embedding", "hc_head_fn", "hc_head_base", "hc_head_scale", "norm", "head", "engrams", "dfly"),
+        ),
         device=device_id,
         graphs=graphs,
         buffers=buffers,
