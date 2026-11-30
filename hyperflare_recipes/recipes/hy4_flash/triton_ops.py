@@ -6,6 +6,21 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+def _mla_ext():
+    try:
+        import exllamav3_ext as ext
+        return ext
+    except ImportError:
+        import os, sys
+        ext_path = os.environ.get("EXL3_EXT_PATH")
+        if ext_path and ext_path not in sys.path:
+            sys.path.insert(0, ext_path)
+        try:
+            import exllamav3_ext as ext
+            return ext
+        except ImportError:
+            return None
 from triton.language.extra.cuda import libdevice
 
 _MATH = dict(enable_fp_fusion=False)
@@ -1052,6 +1067,19 @@ def sliding_mla_flash_attn(
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
+        ext = _mla_ext()
+        if ext is not None and H == 32 and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_sliding_mla_prefill"):
+            rows_i32 = state_rows if state_rows.dtype == torch.int32 else state_rows.to(torch.int32)
+            starts_i32 = starts if starts.dtype == torch.int32 else starts.to(torch.int32)
+            qstart_i32 = query_start_loc if query_start_loc.dtype == torch.int32 else query_start_loc.to(torch.int32)
+            req_i32 = requests if requests.dtype == torch.int32 else requests.to(torch.int32)
+            pos_i32 = pos if pos.dtype == torch.int32 else pos.to(torch.int32)
+            ext.hy4_sliding_mla_prefill(
+                q_lat, q_pe, ckv, k_pe, win_ckv, win_kpe, sinks,
+                rows_i32, starts_i32, qstart_i32, req_i32, pos_i32, live_i8,
+                out, float(sm_scale), int(W), bool(has_chunk_keys),
+            )
+            return out
         BH = 32 if H >= 32 else 16
         BK = 32
         with torch.cuda.device(q_lat.device):
@@ -1727,6 +1755,18 @@ def paged_dsa_mla_flash_attn(
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
+        ext = _mla_ext()
+        if ext is not None and H == 32 and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_paged_dsa_mla_prefill"):
+            bt_i32 = tok_bt if tok_bt.dtype == torch.int32 else tok_bt.to(torch.int32)
+            cp_i32 = cand_pos if cand_pos.dtype == torch.int32 else cand_pos.to(torch.int32)
+            ext.hy4_paged_dsa_mla_prefill(
+                q_lat, q_pe,
+                ckv_q_pages.view(-1, D_C), ckv_s_pages.view(-1, D_C // 32),
+                kpe_q_pages.view(-1, D_R), kpe_s_pages.view(-1, D_R // 32),
+                sinks, bt_i32, cp_i32, live_i8, out,
+                float(sm_scale), int(ckv_q_pages.shape[1]),
+            )
+            return out
         BH = 32 if H >= 32 else 16
         BK = 64 if BH == 32 else 32
         with torch.cuda.device(q_lat.device):
@@ -2225,6 +2265,55 @@ def silu_mul_packed_split_fp16(proj: torch.Tensor, sh_inter: int) -> tuple[torch
         _silu_mul_packed_split_kernel[(R, grid_x)](
             proj, s_act, lat_in, proj.stride(0),
             I=sh_inter, LAT=lat_dim, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return s_act, lat_in
+
+
+@triton.jit
+def _silu_mul_packed_split_replicated_kernel(
+    proj_ptr, sact_ptr, lat_ptr,
+    sproj, LI: tl.constexpr, LAT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    # proj layout: [g_loc (LI), u_loc (LI), lat (LAT), g_peer (LI), u_peer (LI)]
+    # sact layout: [act_loc (LI), act_peer (LI)]
+    r = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    n_li: tl.constexpr = (LI + BLOCK - 1) // BLOCK
+    if blk < n_li:
+        c = blk * BLOCK + tl.arange(0, BLOCK)
+        m = c < LI
+        g = tl.load(proj_ptr + r * sproj + c, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(proj_ptr + r * sproj + LI + c, mask=m, other=0.0)
+        sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+        tl.store(sact_ptr + r * (2 * LI) + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+    elif blk < 2 * n_li:
+        c = (blk - n_li) * BLOCK + tl.arange(0, BLOCK)
+        m = c < LI
+        base = 2 * LI + LAT
+        g = tl.load(proj_ptr + r * sproj + base + c, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(proj_ptr + r * sproj + base + LI + c, mask=m, other=0.0)
+        sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+        tl.store(sact_ptr + r * (2 * LI) + LI + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+    else:
+        c = (blk - 2 * n_li) * BLOCK + tl.arange(0, BLOCK)
+        m = c < LAT
+        lv = tl.load(proj_ptr + r * sproj + 2 * LI + c, mask=m, other=0.0)
+        tl.store(lat_ptr + r * LAT + c, lv, mask=m)
+
+
+def silu_mul_packed_split_replicated_fp16(
+    proj: torch.Tensor, sh_local_inter: int, lat_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    R = proj.shape[0]
+    dev = proj.device
+    s_act = torch.empty((R, 2 * sh_local_inter), dtype=torch.float16, device=dev)
+    lat_in = torch.empty((R, lat_dim), dtype=torch.float16, device=dev)
+    BLOCK = 256 if R <= 48 else 512
+    grid_x = 2 * triton.cdiv(sh_local_inter, BLOCK) + triton.cdiv(lat_dim, BLOCK)
+    with torch.cuda.device(dev):
+        _silu_mul_packed_split_replicated_kernel[(R, grid_x)](
+            proj, s_act, lat_in, proj.stride(0),
+            LI=sh_local_inter, LAT=lat_dim, BLOCK=BLOCK, num_warps=4, **_MATH,
         )
     return s_act, lat_in
 

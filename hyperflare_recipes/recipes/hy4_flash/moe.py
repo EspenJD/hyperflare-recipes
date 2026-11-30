@@ -12,7 +12,7 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_zeros
 
 from .config import ModelConfig
-from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16
+from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16, silu_mul_packed_split_replicated_fp16
 from .weights import EXL3ExpertsWeight
 
 _MOE_TILE = 48  # Decode/spec threshold for exl3_moe_coop (48 * 16 = 768 <= 1024 MAX_SLOTS)
@@ -77,27 +77,33 @@ class EXL3CoopScratch:
         self.prefill_max_tokens = prefill_max_tokens
         if prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
             max_c = int(ext.exl3_moe_max_concurrency(device.index))
-            self.pf_mte = min(prefill_max_tokens, 1024)
+            self.has_heavy = hasattr(ext, "exl3_moe_heavy")
+            self.pf_mte = min(prefill_max_tokens, 384 if self.has_heavy else 1024)
             self.pf_temp_g = persistent_zeros((max_c, self.pf_mte, hi), dtype=torch.float16, device=device)
             self.pf_temp_u = persistent_zeros((max_c, self.pf_mte, hi), dtype=torch.float16, device=device)
             self.pf_inter_g = persistent_zeros((max_c, self.pf_mte, local_inter), dtype=torch.float16, device=device)
             self.pf_inter_u = persistent_zeros((max_c, self.pf_mte, local_inter), dtype=torch.float16, device=device)
             if prefill_max_tokens > self.pf_mte:
-                self.pf_ov_c = min(max_c, 8)
+                self.pf_ov_c = 3 if self.has_heavy else min(max_c, 8)
                 self.pf_ov_temp_g = persistent_zeros((self.pf_ov_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
                 self.pf_ov_temp_u = persistent_zeros((self.pf_ov_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
                 self.pf_ov_inter_g = persistent_zeros((self.pf_ov_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
                 self.pf_ov_inter_u = persistent_zeros((self.pf_ov_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+                self.pf_ov_w = (
+                    persistent_zeros((self.pf_ov_c, hi * local_inter), dtype=torch.float16, device=device)
+                    if self.has_heavy else None
+                )
             else:
                 self.pf_ov_c = 0
-                self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = None
+                self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = self.pf_ov_w = None
             self.pf_out_scratch = persistent_zeros((prefill_max_tokens * topk, hi), dtype=torch.float32, device=device)
             self.pf_locks = persistent_zeros((int(ext.exl3_moe_locks_ints()),), dtype=torch.int32, device=device)
             self.has_grouped_prefill = True
         else:
+            self.has_heavy = False
             self.pf_mte = 0
             self.pf_temp_g = self.pf_temp_u = self.pf_inter_g = self.pf_inter_u = None
-            self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = None
+            self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = self.pf_ov_w = None
             self.pf_out_scratch = self.pf_locks = None
             self.has_grouped_prefill = False
 
@@ -166,6 +172,7 @@ class PreparedEXL3MoE:
         *,
         runtime=None,
         shared_reduce=None,
+        shared_full_reduce=None,
         coordinator=None,
         session=None,
         name: str,
@@ -179,6 +186,7 @@ class PreparedEXL3MoE:
         self.router_w = layer["router_w"]
         self.router_bias = layer["router_bias"]
         self.sh_inter = layer["sh_inter"]
+        self.sh_local_inter = layer.get("sh_local_inter", layer["sh_inter"])
         self.sh_gu_lat = layer["sh_gu_lat"]
         self.sh_down = layer["sh_down"]
         self.latent_out = layer["latent_out"]
@@ -186,10 +194,11 @@ class PreparedEXL3MoE:
         self.experts: EXL3ExpertsWeight = layer["experts"]
 
         self.sharded = runtime is not None and runtime.world_size > 1
+        self.full_reduce = shared_full_reduce if self.sharded else None
         if self.sharded:
             if shared_reduce is not None:
                 self.reduce = shared_reduce
-            else:
+            elif tokens > coop_scratch.max_bsz:
                 device = self.router_w.device
                 src = torch.zeros((tokens, config.routed_hidden), dtype=torch.bfloat16, device=device)
                 dst = torch.zeros((tokens, config.routed_hidden), dtype=torch.bfloat16, device=device)
@@ -197,6 +206,8 @@ class PreparedEXL3MoE:
                     src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
                 )
                 self.reduce.functional(session=session)
+            else:
+                self.reduce = None
         else:
             self.reduce = None
 
@@ -231,6 +242,7 @@ class PreparedEXL3MoE:
         expert_count = torch.zeros((ne + 1,), dtype=torch.int64, device=dev)
         expert_count.scatter_add_(0, flat_e, torch.ones((a_total,), dtype=torch.int64, device=dev))
         expert_start = torch.cumsum(expert_count, dim=0) - expert_count
+        expert_order = torch.argsort(expert_count[:ne], descending=True).contiguous()
         slot_kind = (expert_count > 0).to(torch.int64)
         token_sorted = order // self.topk
         weight_sorted = rw.reshape(-1).index_select(0, order)
@@ -252,33 +264,61 @@ class PreparedEXL3MoE:
         for lo, hi, mt, use_ov in tiers:
             if lo > t_len or lo > hi:
                 continue
-            tg, tu, ig, iu = (
-                (cs.pf_ov_temp_g, cs.pf_ov_temp_u, cs.pf_ov_inter_g, cs.pf_ov_inter_u)
-                if use_ov else
-                (cs.pf_temp_g, cs.pf_temp_u, cs.pf_inter_g, cs.pf_inter_u)
-            )
-            ext.exl3_moe(
-                lat_in,
-                out_f32,
-                expert_count,
-                token_sorted,
-                weight_sorted,
-                tg, tu, ig, iu,
-                0,  # MOE_ACT_SILU
-                kf, kf, kf,
-                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
-                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
-                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
-                False, True, False, True, False, True,
-                self.act_limit,
-                cs.pf_ov_c if use_ov else -1,  # wide groups (23 SMs/expert) for >1024 heavy hitters
-                out_scratch,
-                expert_start,
-                lo,
-                min(hi, t_len),
-                mt,
-                cs.pf_locks,
-            )
+            if use_ov and cs.has_heavy and cs.pf_ov_w is not None:
+                ext.exl3_moe_heavy(
+                    lat_in,
+                    out_f32,
+                    expert_count,
+                    expert_order,
+                    expert_start,
+                    token_sorted,
+                    weight_sorted,
+                    cs.pf_ov_temp_g, cs.pf_ov_temp_u, cs.pf_ov_inter_g, cs.pf_ov_inter_u, cs.pf_ov_w,
+                    0,  # MOE_ACT_SILU
+                    kf, kf, kf,
+                    ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                    ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                    ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                    False, True, False, True, False, True,
+                    self.act_limit,
+                    cs.pf_ov_c,
+                    out_scratch,
+                    expert_start,
+                    lo,
+                    min(hi, t_len),
+                    cs.pf_locks,
+                    0,
+                )
+            else:
+                tg, tu, ig, iu = (
+                    (cs.pf_ov_temp_g, cs.pf_ov_temp_u, cs.pf_ov_inter_g, cs.pf_ov_inter_u)
+                    if use_ov else
+                    (cs.pf_temp_g, cs.pf_temp_u, cs.pf_inter_g, cs.pf_inter_u)
+                )
+                ext.exl3_moe(
+                    lat_in,
+                    out_f32,
+                    expert_count,
+                    token_sorted,
+                    weight_sorted,
+                    tg, tu, ig, iu,
+                    0,  # MOE_ACT_SILU
+                    kf, kf, kf,
+                    ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                    ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                    ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                    False, True, False, True, False, True,
+                    self.act_limit,
+                    cs.pf_ov_c if use_ov else -1,
+                    out_scratch,
+                    expert_start,
+                    lo,
+                    min(hi, t_len),
+                    mt,
+                    cs.pf_locks,
+                    expert_order,
+                    0,
+                )
 
         ext.exl3_moe_gather(
             out_f32,
@@ -297,16 +337,33 @@ class PreparedEXL3MoE:
         t_len = x.shape[0]
         sel, rw = self._route(x)
 
-        proj = F.linear(x, self.sh_gu_lat)
-        s_act, lat_in = silu_mul_packed_split_fp16(proj, self.sh_inter)
-        sh_out = F.linear(s_act, self.sh_down)
-
         ex = self.experts
         cs = self.coop
         kf = float(ex.K)
+        decode_sharded_shared = (
+            t_len <= cs.max_bsz
+            and self.sharded
+            and self.full_reduce is not None
+            and self.sh_local_inter < self.sh_inter
+        )
+        if decode_sharded_shared:
+            # Decode/verify: read ONLY local half of shared_experts (zero extra HBM reads vs baseline!)
+            li_sh = self.sh_local_inter
+            proj = F.linear(x, self.sh_gu_lat[: 2 * li_sh + self.config.routed_hidden])
+            s_act, lat_in = silu_mul_packed_split_fp16(proj, li_sh)
+            sh_out = F.linear(s_act, self.sh_down[:, :li_sh])
+        elif self.sh_local_inter < self.sh_inter:
+            # Prefill with replicated [g_loc, u_loc, lat, g_peer, u_peer] layout
+            proj = F.linear(x, self.sh_gu_lat)
+            s_act, lat_in = silu_mul_packed_split_replicated_fp16(proj, self.sh_local_inter, self.config.routed_hidden)
+            sh_out = F.linear(s_act, self.sh_down)
+        else:
+            proj = F.linear(x, self.sh_gu_lat)
+            s_act, lat_in = silu_mul_packed_split_fp16(proj, self.sh_inter)
+            sh_out = F.linear(s_act, self.sh_down)
+
         if t_len <= cs.max_bsz:
             rw_coop = (rw * live[:, None].to(rw.dtype)) if live is not None else rw
-            # Always pass full fixed-height cs.out so exl3_moe_coop keeps constant ctr_b/runs/rdy/seen offsets!
             ext.exl3_moe_coop(
                 lat_in, sel, rw_coop,
                 -1, -1, ex.in_features,
@@ -349,7 +406,11 @@ class PreparedEXL3MoE:
                 chunks.append(cs.out[:n].to(torch.float16).clone())
             routed_lat = torch.cat(chunks, dim=0)
 
-        if self.sharded:
-            routed_lat = self.reduce(routed_lat.to(torch.bfloat16)).to(torch.float16)
-        combined = torch.addmm(sh_out, routed_lat, self.latent_out.t())
+        if decode_sharded_shared:
+            combined_partial = torch.addmm(sh_out, routed_lat, self.latent_out.t())
+            combined = self.full_reduce(combined_partial.to(torch.bfloat16))
+        else:
+            if self.sharded:
+                routed_lat = self.reduce(routed_lat.to(torch.bfloat16)).to(torch.float16)
+            combined = torch.addmm(sh_out, routed_lat, self.latent_out.t())
         return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined

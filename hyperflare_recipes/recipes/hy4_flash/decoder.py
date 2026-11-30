@@ -265,6 +265,7 @@ class PreparedLayer:
                 coop_scratch,
                 runtime=runtime,
                 shared_reduce=shared_lat_reduce,
+                shared_full_reduce=shared_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp",
@@ -345,12 +346,13 @@ class PreparedDecoder:
                 r_src, r_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
             )
             shared_reduce.functional(session=session)
-            l_src = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
-            l_dst = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
-            shared_lat_reduce = PreparedAllReduce(
-                l_src, l_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
-            )
-            shared_lat_reduce.functional(session=session)
+            if tokens > coop_scratch.max_bsz:
+                l_src = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
+                l_dst = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
+                shared_lat_reduce = PreparedAllReduce(
+                    l_src, l_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
+                )
+                shared_lat_reduce.functional(session=session)
         shared_engram_gather = None
         if engram_gather_runtime is not None and engram_gather_runtime.world_size > 1 and weights.engrams:
             first_eng = next(iter(weights.engrams.values()))

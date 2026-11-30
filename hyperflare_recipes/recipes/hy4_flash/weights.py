@@ -301,22 +301,53 @@ class ModelWeights:
                     layer["router_w"] = to_dev(read_cpu(f"{m}.gate.weight"), torch.float16)
                     layer["router_bias"] = to_dev(read_cpu(f"{m}.gate.e_score_correction_bias"), torch.float32)
                     layer["latent_out"] = to_dev(read_cpu(f"{m}.routed_expert_up_proj.weight"), torch.float16)
-                    # Replicate tiny shared_experts (1536 inter) on both TP2 ranks so MoE all-reduces
-                    # 1536-dim routed_lat before latent_out (2x smaller PCIe payload + overlaps sh_mlp!).
-                    s0, s1 = 0, config.moe_intermediate * config.num_shared_experts
-                    layer["sh_inter"] = s1 - s0
-                    layer["sh_gu_lat"] = to_dev(
-                        torch.cat(
-                            (
-                                read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(s0, s1), slice(None))),
-                                read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(s0, s1), slice(None))),
-                                read_cpu(f"{m}.routed_expert_down_proj.weight"),
+                    # Replicate tiny shared_experts (1536 inter) on TP2 with local shard packed first:
+                    # - Decode/verify (t <= max_bsz) slices [:local] zero-copy (zero extra HBM reads!).
+                    # - Prefill (t > max_bsz) runs full shared_experts and all-reduces 1536-dim routed_lat (2x less PCIe!).
+                    total_sh = config.moe_intermediate * config.num_shared_experts
+                    ls0, ls1 = config.shared_intermediate_range(shard) if hasattr(config, "shared_intermediate_range") else config.moe_intermediate_range(shard)
+                    if shard.world_size == 2 and (ls1 - ls0) * 2 == total_sh:
+                        ps0, ps1 = (ls1, total_sh) if ls0 == 0 else (0, ls0)
+                        layer["sh_local_inter"] = ls1 - ls0
+                        layer["sh_inter"] = total_sh
+                        layer["sh_gu_lat"] = to_dev(
+                            torch.cat(
+                                (
+                                    read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(ls0, ls1), slice(None))),
+                                    read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(ls0, ls1), slice(None))),
+                                    read_cpu(f"{m}.routed_expert_down_proj.weight"),
+                                    read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(ps0, ps1), slice(None))),
+                                    read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(ps0, ps1), slice(None))),
+                                ),
+                                dim=0,
                             ),
-                            dim=0,
-                        ),
-                        torch.float16,
-                    )
-                    layer["sh_down"] = to_dev(read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(s0, s1))), torch.float16)
+                            torch.float16,
+                        )
+                        layer["sh_down"] = to_dev(
+                            torch.cat(
+                                (
+                                    read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(ls0, ls1))),
+                                    read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(ps0, ps1))),
+                                ),
+                                dim=1,
+                            ),
+                            torch.float16,
+                        )
+                    else:
+                        layer["sh_local_inter"] = total_sh
+                        layer["sh_inter"] = total_sh
+                        layer["sh_gu_lat"] = to_dev(
+                            torch.cat(
+                                (
+                                    read_cpu(f"{m}.shared_experts.gate_proj.weight", (slice(0, total_sh), slice(None))),
+                                    read_cpu(f"{m}.shared_experts.up_proj.weight", (slice(0, total_sh), slice(None))),
+                                    read_cpu(f"{m}.routed_expert_down_proj.weight"),
+                                ),
+                                dim=0,
+                            ),
+                            torch.float16,
+                        )
+                        layer["sh_down"] = to_dev(read_cpu(f"{m}.shared_experts.down_proj.weight", (slice(None), slice(0, total_sh))), torch.float16)
                     layer["mlp_post_norm"] = to_dev(read_cpu(f"{m}.combine_output_norm.weight"), torch.bfloat16)
 
                     # EXL3 routed experts: channel-split on 128-wide Hadamard boundary
