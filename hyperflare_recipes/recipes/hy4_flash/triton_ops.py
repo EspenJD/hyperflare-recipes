@@ -1378,6 +1378,7 @@ def _paged_indexer_scores_kernel(
     sqi_t, sqi_h, shw_t, sbt_t, sout_t,
     index_scale, max_pages, g_total,
     H_I: tl.constexpr, D_I: tl.constexpr, GPP: tl.constexpr, BG: tl.constexpr,
+    NO_BACKFILL: tl.constexpr,
 ):
     """Score groups [gb*BG .. gb*BG+BG) directly from kpool_pages via page_table."""
     t = tl.program_id(0).to(tl.int64)
@@ -1386,12 +1387,14 @@ def _paged_indexer_scores_kernel(
     gm = g_offs < g_total
 
     if tl.load(live_ptr + t) == 0:
-        tl.store(out_ptr + t * sout_t + g_offs, tl.full((BG,), float("-inf"), tl.float32), mask=gm)
+        if not NO_BACKFILL:
+            tl.store(out_ptr + t * sout_t + g_offs, tl.full((BG,), float("-inf"), tl.float32), mask=gm)
         return
 
     own_g = tl.load(own_g_ptr + t).to(tl.int64)
     if gb * BG >= own_g:
-        tl.store(out_ptr + t * sout_t + g_offs, tl.full((BG,), float("-inf"), tl.float32), mask=gm)
+        if not NO_BACKFILL:
+            tl.store(out_ptr + t * sout_t + g_offs, tl.full((BG,), float("-inf"), tl.float32), mask=gm)
         return
 
     active_g = gm & (g_offs < own_g)
@@ -1411,8 +1414,84 @@ def _paged_indexer_scores_kernel(
     dots = tl.dot(qi, tl.trans(kp), out_dtype=tl.float32) * index_scale
     dots = tl.maximum(dots, 0.0) * hw[:, None]
     sc = tl.sum(dots, axis=0)
-    sc = tl.where(active_g, sc, float("-inf"))
-    tl.store(out_ptr + t * sout_t + g_offs, sc, mask=gm)
+    if NO_BACKFILL:
+        tl.store(out_ptr + t * sout_t + g_offs, sc, mask=active_g)
+    else:
+        sc = tl.where(active_g, sc, float("-inf"))
+        tl.store(out_ptr + t * sout_t + g_offs, sc, mask=gm)
+
+
+@triton.jit
+def _paged_indexer_scores_tiled_kernel(
+    qi_ptr, hw_ptr, kpool_ptr, bt_ptr, req_ptr, own_g_ptr, live_ptr, out_ptr,
+    sqi_t, sqi_h, shw_t, sbt_t, sout_t,
+    index_scale, max_pages, g_total, T_total,
+    H_I: tl.constexpr, D_I: tl.constexpr, GPP: tl.constexpr,
+    BT: tl.constexpr, BG: tl.constexpr,
+):
+    """Tiled SM120 Tensor Core DSA indexer scoring (BTxBG) with zero -inf backfill past own_g."""
+    tb = tl.program_id(0)
+    gb = tl.program_id(1)
+    t_base = tb * BT
+    g_base = gb * BG
+
+    t_offs = t_base + tl.arange(0, BT)
+    tm = t_offs < T_total
+    live = tl.load(live_ptr + t_offs, mask=tm, other=0) != 0
+    own_g = tl.load(own_g_ptr + t_offs, mask=tm & live, other=0).to(tl.int32)
+    max_own_g = tl.max(own_g, axis=0)
+
+    if g_base >= max_own_g:
+        return
+
+    g_offs = g_base + tl.arange(0, BG)
+    gm = g_offs < g_total
+    active_g = gm & (g_offs < max_own_g)
+
+    reqs = tl.load(req_ptr + t_offs, mask=tm & live, other=-1)
+    first_req = tl.max(reqs, axis=0)
+    min_req = tl.min(tl.where(tm & live, reqs, first_req), axis=0)
+    same_req = (first_req == min_req) & (first_req >= 0)
+
+    di = tl.arange(0, D_I)
+    if same_req:
+        any_t = tl.min(tl.where(tm & live, t_offs, T_total), axis=0).to(tl.int64)
+        safe_g = tl.where(active_g, g_offs, 0)
+        pidx = tl.minimum(safe_g // GPP, max_pages - 1)
+        page = tl.load(bt_ptr + any_t * sbt_t + pidx, mask=active_g, other=0).to(tl.int64)
+        page = tl.maximum(page, 0)
+        flat_g = page * GPP + (safe_g % GPP)
+        kp_t = tl.trans(tl.load(kpool_ptr + flat_g[:, None] * D_I + di[None, :], mask=active_g[:, None], other=0.0))
+
+        acc = tl.zeros((BT, BG), dtype=tl.float32)
+        for h in range(H_I):
+            q_h = tl.load(qi_ptr + t_offs[:, None] * sqi_t + h * sqi_h + di[None, :], mask=(tm & live)[:, None], other=0.0)
+            hw_h = tl.load(hw_ptr + t_offs * shw_t + h, mask=tm & live, other=0.0).to(tl.float32)
+            dot = tl.dot(q_h, kp_t, out_dtype=tl.float32) * index_scale
+            acc += tl.maximum(dot, 0.0) * hw_h[:, None]
+
+        out_m = (tm & live)[:, None] & (g_offs[None, :] < own_g[:, None]) & gm[None, :]
+        tl.store(out_ptr + t_offs[:, None] * sout_t + g_offs[None, :], acc, mask=out_m)
+    else:
+        hi = tl.arange(0, H_I)
+        for i in range(BT):
+            t_i = t_base + i
+            if t_i < T_total:
+                if tl.load(live_ptr + t_i) != 0:
+                    og = tl.load(own_g_ptr + t_i).to(tl.int64)
+                    if g_base < og:
+                        ag = gm & (g_offs < og)
+                        sg = tl.where(ag, g_offs, 0)
+                        pi = tl.minimum(sg // GPP, max_pages - 1)
+                        pg = tl.maximum(tl.load(bt_ptr + t_i * sbt_t + pi, mask=ag, other=0).to(tl.int64), 0)
+                        fg = pg * GPP + (sg % GPP)
+                        kp = tl.load(kpool_ptr + fg[:, None] * D_I + di[None, :], mask=ag[:, None], other=0.0)
+                        q_i = tl.load(qi_ptr + t_i * sqi_t + hi[:, None] * sqi_h + di[None, :])
+                        hw_i = tl.load(hw_ptr + t_i * shw_t + hi).to(tl.float32)
+                        dots = tl.dot(q_i, tl.trans(kp), out_dtype=tl.float32) * index_scale
+                        dots = tl.maximum(dots, 0.0) * hw_i[:, None]
+                        sc = tl.sum(dots, axis=0)
+                        tl.store(out_ptr + t_i * sout_t + g_offs, sc, mask=ag)
 
 
 def paged_indexer_scores(
@@ -1424,19 +1503,36 @@ def paged_indexer_scores(
     live: torch.Tensor,
     index_scale: float,
     g_total: int,
+    *,
+    req_i32: torch.Tensor | None = None,
+    own_g_i32: torch.Tensor | None = None,
+    live_i8: torch.Tensor | None = None,
+    no_backfill: bool = False,
 ) -> torch.Tensor:
     T, H_I, D_I = qi.shape
     GPP = kpool_pages.shape[1]
-    BG = 64
+    li8 = live_i8 if live_i8 is not None else live.to(torch.int8)
     out = torch.empty((T, g_total), dtype=torch.float32, device=qi.device)
     with torch.cuda.device(qi.device):
-        _paged_indexer_scores_kernel[(T, triton.cdiv(g_total, BG))](
-            qi, hw, kpool_pages, tok_bt, own_g, live.to(torch.int8), out,
-            qi.stride(0), qi.stride(1), hw.stride(0), tok_bt.stride(0), out.stride(0),
-            index_scale, tok_bt.shape[1], g_total,
-            H_I=H_I, D_I=D_I, GPP=GPP, BG=BG,
-            num_warps=4,
-        )
+        if T >= 64 and no_backfill and req_i32 is not None and own_g_i32 is not None:
+            BT, BG = 64, 128
+            _paged_indexer_scores_tiled_kernel[(triton.cdiv(T, BT), triton.cdiv(g_total, BG))](
+                qi, hw, kpool_pages, tok_bt, req_i32, own_g_i32, li8, out,
+                qi.stride(0), qi.stride(1), hw.stride(0), tok_bt.stride(0), out.stride(0),
+                index_scale, tok_bt.shape[1], g_total, T,
+                H_I=H_I, D_I=D_I, GPP=GPP, BT=BT, BG=BG,
+                num_warps=4, num_stages=3,
+            )
+        else:
+            BG = 64
+            _paged_indexer_scores_kernel[(T, triton.cdiv(g_total, BG))](
+                qi, hw, kpool_pages, tok_bt, own_g, li8, out,
+                qi.stride(0), qi.stride(1), hw.stride(0), tok_bt.stride(0), out.stride(0),
+                index_scale, tok_bt.shape[1], g_total,
+                H_I=H_I, D_I=D_I, GPP=GPP, BG=BG,
+                NO_BACKFILL=no_backfill,
+                num_warps=4,
+            )
     return out
 
 

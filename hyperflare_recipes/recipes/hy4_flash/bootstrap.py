@@ -227,6 +227,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             local_inter=i1 - i0,
             device=device,
             prefill_max_tokens=config.prefill_chunk_size,
+            num_experts=model_cfg.num_experts,
         )
 
         coordinator = CollectivePreparation(group) if group is not None else None

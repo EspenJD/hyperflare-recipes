@@ -46,6 +46,8 @@ class StepMeta:
     g_in_page: torch.Tensor
     g_start_pos: torch.Tensor
     own_g: torch.Tensor
+    own_g_i32: torch.Tensor
+    req_i32: torch.Tensor
     rope_pos: torch.Tensor
     g_start_rope_pos: torch.Tensor
 
@@ -77,6 +79,8 @@ class StepMeta:
         off_in_page = torch.where(valid_page, safe_pos % PAGE_TOKENS, 0)
         g_in_page = off_in_page // r
         own_g = safe_pos // r
+        own_g_i32 = torch.where(live, own_g, 0).clamp(0, max_pages * (PAGE_TOKENS // r)).to(torch.int32)
+        req_i32 = metadata.requests.to(torch.int32)
         g_start_pos = own_g * r
 
         rp = getattr(metadata, "rotary_positions", None)
@@ -122,7 +126,7 @@ class StepMeta:
             pos=pos, live=live, live_i8=live_i8, safe_pos=safe_pos, safe_row=safe_row,
             pf_write_live=pf_write_live, idx_write_live_i8=idx_write_live_i8,
             valid_page=valid_page, valid_kpool=valid_kpool, safe_page=safe_page, g_in_page=g_in_page,
-            g_start_pos=g_start_pos, own_g=own_g,
+            g_start_pos=g_start_pos, own_g=own_g, own_g_i32=own_g_i32, req_i32=req_i32,
             rope_pos=rope_pos, g_start_rope_pos=g_start_rope_pos,
         )
 

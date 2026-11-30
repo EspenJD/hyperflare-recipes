@@ -50,6 +50,7 @@ class EXL3CoopScratch:
         device: torch.device,
         *,
         prefill_max_tokens: int = 512,
+        num_experts: int = 512,
     ):
         self.max_bsz = max_bsz
         self.topk = topk
@@ -75,7 +76,23 @@ class EXL3CoopScratch:
         # Grouped prefill scratch (CoreStorage-owned, zero host sync inside CUDA graphs!)
         ext = _ext()
         self.prefill_max_tokens = prefill_max_tokens
-        if prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
+        self.has_otf = prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_otf")
+        if self.has_otf:
+            self.has_heavy = False
+            self.pf_mte = 0
+            self.pf_temp_g = self.pf_temp_u = self.pf_inter_g = self.pf_inter_u = None
+            self.pf_ov_c = 0
+            self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = self.pf_ov_w = None
+            self.pf_locks = None
+            a_max = prefill_max_tokens * topk
+            self.pf_out_scratch = persistent_zeros((a_max, hi), dtype=torch.float32, device=device)
+            self.pf_otf_inter_g = persistent_zeros((a_max, local_inter), dtype=torch.float16, device=device)
+            self.pf_otf_tile_ws = persistent_zeros(
+                (int(ext.exl3_moe_otf_ws_ints(num_experts, a_max)),), dtype=torch.int32, device=device
+            )
+            self.has_grouped_prefill = True
+        elif prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
+            self.pf_otf_inter_g = self.pf_otf_tile_ws = None
             max_c = int(ext.exl3_moe_max_concurrency(device.index))
             self.has_heavy = hasattr(ext, "exl3_moe_heavy")
             self.pf_mte = min(prefill_max_tokens, 384 if self.has_heavy else 1024)
@@ -104,15 +121,20 @@ class EXL3CoopScratch:
             self.pf_mte = 0
             self.pf_temp_g = self.pf_temp_u = self.pf_inter_g = self.pf_inter_u = None
             self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = self.pf_ov_w = None
+            self.pf_otf_inter_g = self.pf_otf_tile_ws = None
             self.pf_out_scratch = self.pf_locks = None
             self.has_grouped_prefill = False
 
     def disposable_tensors(self) -> list[torch.Tensor]:
         out = [self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out]
-        if self.has_grouped_prefill:
+        if self.has_otf:
+            out.extend([self.pf_out_scratch, self.pf_otf_inter_g, self.pf_otf_tile_ws])
+        elif self.has_grouped_prefill:
             out.extend([self.pf_temp_g, self.pf_temp_u, self.pf_inter_g, self.pf_inter_u, self.pf_out_scratch, self.pf_locks])
             if self.pf_ov_temp_g is not None:
                 out.extend([self.pf_ov_temp_g, self.pf_ov_temp_u, self.pf_ov_inter_g, self.pf_ov_inter_u])
+                if self.pf_ov_w is not None:
+                    out.append(self.pf_ov_w)
         return out
 
 
@@ -250,6 +272,37 @@ class PreparedEXL3MoE:
         out_f32 = torch.zeros((t_len, ex.in_features), dtype=torch.float32, device=dev)
         out_scratch = cs.pf_out_scratch[:a_total]
         kf = float(ex.K)
+
+        if cs.has_otf:
+            ext.exl3_moe_otf(
+                lat_in,
+                expert_count,
+                expert_order,
+                expert_start,
+                token_sorted,
+                weight_sorted,
+                cs.pf_otf_inter_g[:a_total],
+                out_scratch,
+                cs.pf_otf_tile_ws,
+                0,  # MOE_ACT_SILU
+                kf, kf, kf,
+                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                False, True, False, True, False, True,
+                self.act_limit,
+            )
+            ext.exl3_moe_gather(
+                out_f32,
+                out_scratch,
+                flat_e,
+                inv_order,
+                expert_start[:ne],
+                expert_start[:ne],
+                slot_kind[:ne],
+                weight_sorted,
+            )
+            return out_f32.to(torch.float16)
 
         pf_mte = cs.pf_mte
         hi_fast = min(t_len, pf_mte)

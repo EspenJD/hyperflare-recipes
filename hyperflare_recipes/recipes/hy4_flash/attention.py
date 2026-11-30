@@ -224,6 +224,7 @@ class PreparedAttention:
             safe_row, idx_write_live_i8 = sm.safe_row, sm.idx_write_live_i8
             valid_kpool, safe_page, g_in_page = sm.valid_kpool, sm.safe_page, sm.g_in_page
             g_start_pos, own_g = sm.g_start_rope_pos, sm.own_g
+            own_g_i32, req_i32 = sm.own_g_i32, sm.req_i32
             rope_pos = sm.rope_pos
         else:
             pos = metadata.positions.to(torch.int64)
@@ -231,6 +232,7 @@ class PreparedAttention:
             live_i8 = live.to(torch.int8)
             safe_pos = torch.where(live, pos, 0)
             req_idx = metadata.requests.to(torch.int64)
+            req_i32 = metadata.requests.to(torch.int32)
             req_state = metadata.state_rows.to(torch.int64).index_select(0, req_idx)
             safe_row = torch.where(live, req_state, 0)
             req_end = metadata.starts.to(torch.int64).index_select(0, req_idx) + metadata.lengths.to(torch.int64).index_select(0, req_idx)
@@ -244,6 +246,7 @@ class PreparedAttention:
             g_in_page = off_in_page // r
             g_start_pos = (safe_pos // r) * r
             own_g = safe_pos // r
+            own_g_i32 = torch.where(live, own_g, 0).clamp(0, max_pages * gpp).to(torch.int32)
             rope_pos = safe_pos
 
         indexed_write_planes_q8(
@@ -265,9 +268,12 @@ class PreparedAttention:
         k_sel = min(self.index_group_topk - 1, g_total)
         k_sel_pad = ((k_sel + 31) // 32) * 32
 
-        sc = paged_indexer_scores(qi, hw, kpool_pages, tok_bt, own_g, live, self.index_scale, g_total)
+        sc = paged_indexer_scores(
+            qi, hw, kpool_pages, tok_bt, own_g, live, self.index_scale, g_total,
+            req_i32=req_i32, own_g_i32=own_g_i32, live_i8=live_i8, no_backfill=True,
+        )
         gi = torch.empty((t_len, k_sel_pad), dtype=torch.int32, device=pos.device)
-        ext.dsa_topk(sc, gi, k_sel, None, 0)
+        ext.dsa_topk(sc, gi, k_sel, own_g_i32, 1)
         cand_pos = expand_cand_pos(gi, own_g, safe_pos, live, k_sel, r)
 
         if self.capture_snap:
