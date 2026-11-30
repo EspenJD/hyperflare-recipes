@@ -22,6 +22,7 @@ from ignition.components.capacity import (
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs
 from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
@@ -43,7 +44,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs, prepare_batch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -55,6 +56,8 @@ from .decoder import Hy4Resume, PreparedDecoder, Scratch
 from .moe import EXL3CoopScratch, _MOE_TILE
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .speculative import PreparedHy4SpeculativeRound, SpeculativeOwner
+from .vision import PreparedHy4Vision
+from .vision_state import FEATURES_PER_REQUEST, Hy4VisionState, PATCH_CAPACITIES, PreparedHy4VisionGeneration, VisionInputs
 from .weights import ModelWeights
 
 
@@ -159,6 +162,9 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         model_cfg = ModelConfig.load(snapshot)
 
     drafting = (config.speculation is not None) and model_cfg.has_dfly
+    has_vision_weights = ("vit.embeddings.patch_embedding.weight" in manifest.tensors) and (model_cfg.vision is not None)
+    vision_enabled = has_vision_weights and (not config.language_model_only) and (config.image_concurrency > 0 or config.parameters.vision is None)
+    image_slots = max(1, config.image_concurrency) if vision_enabled else 0
 
     transient = contextlib.ExitStack()
     if core_storage is not None:
@@ -173,10 +179,11 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             host_engram_layers=config.host_engram_layers,
             progress=stage,
             load_dfly=drafting,
+            load_vision=vision_enabled,
         )
 
     effective_context = config.context
-    layout = continuation_layout(model_cfg)
+    layout = continuation_layout(model_cfg, vision=vision_enabled)
     snapshots = max(1, config.snapshot_budget_bytes // layout.row_bytes)
     slots = request_capacity(config.max_active)
     blocks = effective_context // PAGE_TOKENS
@@ -198,11 +205,12 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             storage=core_storage,
             maximum_pages=max(pages, total_memory // bytes_per_page),
             maximum_rows=max(state_rows + 1, total_memory // layout.row_bytes),
+            vision=vision_enabled,
             backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
         )
         vocabulary = model_cfg.vocab_size
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        inputs = (RotaryBatchInputs if vision_enabled else BatchInputs).allocate(tokens, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -260,7 +268,9 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "headers": [s.header_sha256 for s in manifest.shards],
                     "world_size": shard.world_size,
                     "dfly": drafting,
-                    "contract": "hy4_flash.exl3.v3",
+                    "vision": vision_enabled,
+                    "image_slots": image_slots,
+                    "contract": "hy4_flash.exl3.v4" if vision_enabled else "hy4_flash.exl3.v3",
                 },
                 sort_keys=True,
             ).encode()
@@ -288,10 +298,25 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         )
         arena = ScratchArena(device)
         session.register_scratch(arena)
+        vision_prefill = vision_state = vision_inputs = None
+        if vision_enabled:
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_state = Hy4VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_newline=weights.vision.image_newline,
+                features=FEATURES_PER_REQUEST,
+                hidden=model_cfg.hidden,
+                image_slots=image_slots,
+            )
+            vision_inputs = VisionInputs.allocate(device)
         buffers = dict(
             inputs.buffers(),
             **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+            **(vision_prefill.buffers() if vision_prefill is not None else {}),
+            **(vision_inputs.buffers() if vision_inputs is not None else {}),
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
@@ -328,6 +353,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         len(modes) * (len(prefill_sizes) + 4 * len(batch_sizes))
         + (len(batch_sizes) if False in modes else 0)
         + len(spec_shapes)
+        + (len(PATCH_CAPACITIES) if vision_enabled else 0)
     )
 
     with phase(progress, "Construct graph catalog", total=total_graphs) as stage:
@@ -337,6 +363,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             stage.update(advance=1)
 
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        decode_inputs = tuple(name for name in forward_inputs if name != "prefill_positions")
+        prefill_inputs = (*forward_inputs, *(vision_prefill.buffers() if vision_prefill is not None else ()))
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, dfly=None)
             suffix = "-no-mtp" if drafting and not enabled else ""
@@ -360,6 +388,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         coop_scratch,
                         mode=mode,
                         snap_layers=snap_layers,
+                        vision_state=vision_state if mode == "prefill" else None,
                         runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
                         vocabulary_runtime=vocabulary_collective,
                         engram_gather_runtime=engram_collective,
@@ -367,7 +396,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         session=session,
                         name=name,
                     )
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
+                    batch = prepare_batch(
+                        inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
+                        validate_prefill=vision_state.validate_prefill if (mode == "prefill" and vision_state is not None) else None,
+                    )
                     forward = PreparedGeneration(
                         decoder,
                         batch,
@@ -380,14 +412,34 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         name=f"{name}.generation",
                         workspace=arena,
                     )
-                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs, enabled=enabled)
+                    fields = prefill_inputs if mode == "prefill" else decode_inputs
+                    add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+
+
+        vision_owners = ()
+        if vision_enabled:
+            vision_fields = (*vision_inputs.buffers(), "vision_feature_slot")
+            owners = []
+            for capacity in reversed(PATCH_CAPACITIES):
+                encoder = PreparedHy4Vision(weights.vision, model_cfg.vision, capacity)
+                add(
+                    f"vision{capacity}",
+                    PreparedHy4VisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence),
+                    "vision",
+                    1,
+                    capacity,
+                    vision_fields,
+                    enabled=None,
+                )
+                owners.append(encoder)
+            vision_owners = tuple(owners)
 
         if spec_owner is not None:
             for batch, width in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{batch}x{width}"
                 forward = PreparedHy4SpeculativeRound(spec_owner, batch, width, name)
                 forward.prepare()
-                add(name, forward, "speculative", batch, width, forward_inputs, enabled=True)
+                add(name, forward, "speculative", batch, width, decode_inputs, enabled=True)
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
@@ -491,10 +543,15 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         state_rows=state_rows,
         snapshots=snapshots,
         page_tokens=PAGE_TOKENS,
-        frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids),
+        frontend=prepare_frontend(
+            snapshot,
+            eos_token_ids=eos_ids,
+            image_profile="hy4" if vision_enabled else None,
+            preprocessor=(snapshot / "processor_config.json") if vision_enabled else None,
+        ),
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
-        model_contract=prepare_contract(signatures, buffers, pool, config=model_cfg, drafting=drafting),
+        model_contract=prepare_contract(signatures, buffers, pool, config=model_cfg, drafting=drafting, vision=vision_enabled, image_slots=image_slots),
     )
     if drafting:
         server_config.update(
@@ -541,7 +598,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
-            components=("embedding", "hc_head_fn", "hc_head_base", "hc_head_scale", "norm", "head", "engrams", "dfly"),
+            components=("embedding", "hc_head_fn", "hc_head_base", "hc_head_scale", "norm", "head", "engrams", "dfly", *(("vision",) if vision_enabled else ())),
         ),
         device=device_id,
         graphs=graphs,
@@ -553,7 +610,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         memory_report=memory,
         close_resources=tuple(close_resources),
         export_zero_ranges=(
-            *storage_ranges([arena.tensor, *coop_scratch.disposable_tensors()]),
+            *storage_ranges([arena.tensor, *coop_scratch.disposable_tensors(), *((vision_state.arena,) if vision_state is not None else ())]),
             *completion.zero_ranges(),
         ),
         resources=(
@@ -576,6 +633,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             prefill_collective,
             vocabulary_collective,
             engram_collective,
+            vision_state,
+            vision_inputs,
+            vision_prefill,
+            vision_owners,
         ),
     )
 

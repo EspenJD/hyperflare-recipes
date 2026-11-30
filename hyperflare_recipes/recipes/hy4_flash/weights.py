@@ -93,6 +93,20 @@ class EngramLayerWeight:
     hc_scale: torch.Tensor           # (4, ...) BF16 CUDA
 
 
+
+@dataclass(frozen=True)
+class VisionWeights:
+    patch_weight: torch.Tensor       # (1152, 768) BF16
+    patch_bias: torch.Tensor         # (1152,) BF16
+    pos_embed: torch.Tensor          # (16384, 1152) BF16 (table[1:16385])
+    layers: tuple[dict[str, torch.Tensor], ...]
+    perceive_norm: torch.Tensor      # (1152,) BF16
+    perceive_fc1_w: torch.Tensor     # (4608, 4608) BF16 (permuted from [4608, 1152, 2, 2])
+    perceive_fc1_b: torch.Tensor     # (4608,) BF16
+    perceive_fc2_w: torch.Tensor     # (3072, 4608) BF16
+    perceive_fc2_b: torch.Tensor     # (3072,) BF16
+    image_newline: torch.Tensor      # (3072,) BF16
+
 @dataclass(frozen=True)
 class DFlyWeights:
     enorm: torch.Tensor
@@ -124,6 +138,7 @@ class ModelWeights:
     mapped_host_bytes: int
     draft: Any = None
     dfly: DFlyWeights | None = None
+    vision: VisionWeights | None = None
 
     @classmethod
     def load(
@@ -137,6 +152,7 @@ class ModelWeights:
         host_engram_layers: tuple[int, ...] = (31,),
         progress=None,
         load_dfly: bool = False,
+        load_vision: bool = False,
     ) -> "ModelWeights":
         root = Path(snapshot).resolve()
         config = ModelConfig.load(root)
@@ -536,6 +552,49 @@ class ModelWeights:
                     corr_e_gu=to_dev(torch.cat((cg[:, hd:], cu[:, hd:]), dim=0), torch.float16),
                     corr_down=to_dev(read_cpu(f"{dp}.hidden_correction.down_proj.weight"), torch.float16),
                 )
+            vision_weights: VisionWeights | None = None
+            if load_vision and config.vision is not None and "vit.embeddings.patch_embedding.weight" in weight_map:
+                vc = config.vision
+                vit_layers = []
+                for vi in range(vc.num_layers):
+                    vp = f"vit.layers.{vi}"
+                    qw = read_cpu(f"{vp}.self_attn.q_proj.weight")
+                    kw = read_cpu(f"{vp}.self_attn.k_proj.weight")
+                    vw = read_cpu(f"{vp}.self_attn.v_proj.weight")
+                    qb = read_cpu(f"{vp}.self_attn.q_proj.bias")
+                    kb = read_cpu(f"{vp}.self_attn.k_proj.bias")
+                    vb = read_cpu(f"{vp}.self_attn.v_proj.bias")
+                    vit_layers.append({
+                        "ln1_w": to_dev(read_cpu(f"{vp}.input_layernorm.weight"), torch.bfloat16),
+                        "ln1_b": to_dev(read_cpu(f"{vp}.input_layernorm.bias"), torch.bfloat16),
+                        "qkv_w": to_dev(torch.cat((qw, kw, vw), dim=0), torch.bfloat16),
+                        "qkv_b": to_dev(torch.cat((qb, kb, vb), dim=0), torch.bfloat16),
+                        "o_w": to_dev(read_cpu(f"{vp}.self_attn.o_proj.weight"), torch.bfloat16),
+                        "o_b": to_dev(read_cpu(f"{vp}.self_attn.o_proj.bias"), torch.bfloat16),
+                        "ln2_w": to_dev(read_cpu(f"{vp}.post_attention_layernorm.weight"), torch.bfloat16),
+                        "ln2_b": to_dev(read_cpu(f"{vp}.post_attention_layernorm.bias"), torch.bfloat16),
+                        "fc1_w": to_dev(read_cpu(f"{vp}.mlp.dense_h_to_4h.weight"), torch.bfloat16),
+                        "fc1_b": to_dev(read_cpu(f"{vp}.mlp.dense_h_to_4h.bias"), torch.bfloat16),
+                        "fc2_w": to_dev(read_cpu(f"{vp}.mlp.dense_4h_to_h.weight"), torch.bfloat16),
+                        "fc2_b": to_dev(read_cpu(f"{vp}.mlp.dense_4h_to_h.bias"), torch.bfloat16),
+                    })
+                pe_w = read_cpu("vit.embeddings.patch_embedding.weight").reshape(vc.hidden_size, -1)
+                pos_full = read_cpu("vit.embeddings.position_embedding.weight")
+                edge = vc.position_side
+                p0_w = read_cpu("vit.perceive.proj.0.weight").permute(0, 2, 3, 1).reshape(vc.hidden_size * 4, vc.hidden_size * 4)
+                p2_w = read_cpu("vit.perceive.proj.2.weight").reshape(vc.out_hidden_size, vc.hidden_size * 4)
+                vision_weights = VisionWeights(
+                    patch_weight=to_dev(pe_w, torch.bfloat16),
+                    patch_bias=to_dev(read_cpu("vit.embeddings.patch_embedding.bias"), torch.bfloat16),
+                    pos_embed=to_dev(pos_full[1 : edge * edge + 1], torch.bfloat16),
+                    layers=tuple(vit_layers),
+                    perceive_norm=to_dev(read_cpu("vit.perceive.norm.weight"), torch.bfloat16),
+                    perceive_fc1_w=to_dev(p0_w, torch.bfloat16),
+                    perceive_fc1_b=to_dev(read_cpu("vit.perceive.proj.0.bias"), torch.bfloat16),
+                    perceive_fc2_w=to_dev(p2_w, torch.bfloat16),
+                    perceive_fc2_b=to_dev(read_cpu("vit.perceive.proj.2.bias"), torch.bfloat16),
+                    image_newline=to_dev(read_cpu("vit.perceive.image_newline"), torch.bfloat16),
+                )
         finally:
             handles.clear()
 
@@ -554,4 +613,5 @@ class ModelWeights:
             allocated_bytes=after - before,
             mapped_host_bytes=mapped_host_bytes,
             dfly=dfly_weights,
+            vision=vision_weights,
         )

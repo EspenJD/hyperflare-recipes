@@ -223,7 +223,8 @@ class PreparedAttention:
             pos, live, live_i8, safe_pos = sm.pos, sm.live, sm.live_i8, sm.safe_pos
             safe_row, idx_write_live_i8 = sm.safe_row, sm.idx_write_live_i8
             valid_kpool, safe_page, g_in_page = sm.valid_kpool, sm.safe_page, sm.g_in_page
-            g_start_pos, own_g = sm.g_start_pos, sm.own_g
+            g_start_pos, own_g = sm.g_start_rope_pos, sm.own_g
+            rope_pos = sm.rope_pos
         else:
             pos = metadata.positions.to(torch.int64)
             live = pos >= 0
@@ -243,6 +244,7 @@ class PreparedAttention:
             g_in_page = off_in_page // r
             g_start_pos = (safe_pos // r) * r
             own_g = safe_pos // r
+            rope_pos = safe_pos
 
         indexed_write_planes_q8(
             ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
@@ -256,7 +258,7 @@ class PreparedAttention:
         indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_kpool)
 
         qi = F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
-        qi = rope_tail_fp16(qi, safe_pos, self.inv_freq, self.rope)
+        qi = rope_tail_fp16(qi, rope_pos, self.inv_freq, self.rope)
         hw = hw_raw.float()
 
         g_total = max_pages * gpp
@@ -285,8 +287,8 @@ class PreparedAttention:
         )
 
     def __call__(self, x: torch.Tensor, metadata, step_meta=None, *, apply_post_norm: bool = True) -> torch.Tensor:
-        safe_pos = step_meta.safe_pos if step_meta is not None else metadata.positions.clamp(min=0).to(torch.int64)
-        q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw = self._project_qkvg(x, safe_pos)
+        rope_pos = step_meta.rope_pos if step_meta is not None else metadata.positions.clamp(min=0).to(torch.int64)
+        q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw = self._project_qkvg(x, rope_pos)
         if self.is_indexed:
             o_lat = self._attend_indexed(q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, step_meta)
         else:

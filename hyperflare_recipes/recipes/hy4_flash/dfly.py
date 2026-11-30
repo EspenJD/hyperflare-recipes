@@ -217,6 +217,7 @@ class PreparedDFly2:
         starts: torch.Tensor,
         page_tables: torch.Tensor,
         active: torch.Tensor,
+        rope_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run 5-layer DFly2 block over [pending, M, ..., M] -> z (B, W, 3072) FP16."""
         B, W = self.batch, self.width
@@ -238,7 +239,8 @@ class PreparedDFly2:
         x0_fused = x0 + self.dfly.fusion_gate * F.linear(v_fus, self.dfly.eh_proj).float()
         x = torch.cat((x0_fused.unsqueeze(1), x[:, 1:]), dim=1)
 
-        rpos = (starts.clamp_min(0).to(torch.int64).view(B, 1) + torch.arange(W, device=dev, dtype=torch.int64).view(1, W)).reshape(-1)
+        r_base = starts if rope_starts is None else rope_starts
+        rpos = (r_base.clamp_min(0).to(torch.int64).view(B, 1) + torch.arange(W, device=dev, dtype=torch.int64).view(1, W)).reshape(-1)
         h = x.reshape(B * W, self.config.hidden)
         for idx, blk in enumerate(self.blocks):
             h = blk(h, rpos, page_tables, snaps[:, idx].contiguous(), starts, active, W)

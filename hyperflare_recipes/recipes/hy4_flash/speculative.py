@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.components.state import gather_rows, save_hidden
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
-from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_batch import Metadata, prepare_batch, row_rotary_offsets
 from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
@@ -21,7 +22,7 @@ from hyperflare_recipes.components.speculation import (
 from .decoder import PreparedDecoder, Scratch
 from .dfly import PreparedDFly2
 from .engram import commit_engram_history_speculative
-from .triton_ops import ring_write_ckv_kpe
+from .triton_ops import ring_write_ckv_kpe, update_idx_tail_rope
 
 
 class SpeculativeOwner:
@@ -83,7 +84,7 @@ class PreparedHy4SpeculativeRound:
         c = o.weights.config
         device = o.pool.backing.device
 
-        self.validator = PreparedBatch(
+        self.validator = prepare_batch(
             o.inputs,
             o.requests,
             Metadata.allocate(b, b, o.blocks, device),
@@ -229,6 +230,7 @@ class PreparedHy4SpeculativeRound:
         safe = slots.clamp(0, o.requests.capacity - 1)
         active = validated.lengths > 0
         before = o.requests.consumed_tokens[safe]
+        rotary_delta = row_rotary_offsets(validated)
         limits = torch.where(active, o.inputs.query_lengths[:b].clamp(1, w), 0)
         states = o.inputs.request_state_rows[safe, 0]
         pages = o.inputs.page_tables[safe]
@@ -249,7 +251,8 @@ class PreparedHy4SpeculativeRound:
             snaps = o.pool.dfly_snaps.index_select(0, safe_states)  # (B, 5, 2048) int32
             dfly_ok = active & (o.pool.dfly_valid.index_select(0, safe_states).squeeze(-1) > 0) & (before > 0)
 
-            z = self.draft.block_forward(candidates[:, 0], previous, snaps, before, pages, dfly_ok)
+            rope_starts = before if rotary_delta is None else (before + rotary_delta)
+            z = self.draft.block_forward(candidates[:, 0], previous, snaps, before, pages, dfly_ok, rope_starts=rope_starts)
             h_gu_all = self.draft.prepare_correction(z)
             for i, prop in enumerate(proposals):
                 prev_tok = candidates[:, 0] if i == 0 else drafts[:, i - 1]
@@ -291,6 +294,10 @@ class PreparedHy4SpeculativeRound:
             sample_count=b * w,
             max_query_tokens=w,
         )
+        if rotary_delta is not None:
+            v_pos = metadata.positions.to(torch.int64)
+            v_rope = torch.where(v_pos >= 0, v_pos + rotary_delta[metadata.requests.to(torch.int64)], -1)[:, None]
+            metadata = replace(metadata, rotary_positions=v_rope)
         hidden, logits, _, _ = self.decoder(metadata)
         logits_bw = logits.view(b, w, -1)
 
@@ -323,6 +330,9 @@ class PreparedHy4SpeculativeRound:
             ckv, k_pe = sl_layer.self_attn.last_verify_kv
             win_ckv, win_kpe = o.pool.sliding_ring(sl_layer.index)
             ring_write_ckv_kpe(win_ckv, win_kpe, ckv, k_pe, safe_row, safe_pos, live_acc)
+        if o.pool.idx_tail_rope is not None:
+            v_rp = metadata.rotary_positions[:, 0].to(torch.int64) if metadata.rotary_positions is not None else safe_pos
+            update_idx_tail_rope(o.pool.idx_tail_rope, torch.where(live_acc, v_rp, 0).contiguous(), safe_row, safe_pos, live_acc.to(torch.int8))
 
         # 2. Commit accepted Engram 2-token history
         commit_engram_history_speculative(

@@ -11,7 +11,7 @@ from ignition.declaration import (
     SamplingDefaults,
     SamplingRange,
 )
-from ignition.parameters import SpeculationParameters
+from ignition.parameters import SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from .bootstrap import Hy4FlashParameters
@@ -114,5 +114,8 @@ RECIPE = Recipe(
         max_concurrency_limit=16,
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=5, token_capacity=48),
+        vision=VisionParameters(image_concurrency=2, separable_encoder=True),
     ),
+    max_images=8,
+    image_bytes=96 << 20,
 )

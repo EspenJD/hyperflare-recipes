@@ -16,7 +16,36 @@ PAGE_TOKENS = 128
 EOS_TOKEN_ID = 120025
 BOS_TOKEN_ID = 120000
 ENGRAM_MASKED_IDS = (120002, 120120, 120124)
+IMAGE_START_TOKEN_ID = 120118
+IMAGE_END_TOKEN_ID = 120119
+IMAGE_TOKEN_ID = 120120
+IMAGE_NEWLINE_TOKEN_ID = 120121
 
+
+
+@dataclass(frozen=True)
+class VisionConfig:
+    hidden_size: int = 1152
+    num_layers: int = 27
+    num_heads: int = 16
+    intermediate_size: int = 4304
+    eps: float = 1e-5
+    patch_size: int = 16
+    merge_size: int = 2
+    max_image_size: int = 2048
+    out_hidden_size: int = 3072
+    image_token_id: int = IMAGE_TOKEN_ID
+    image_newline_token_id: int = IMAGE_NEWLINE_TOKEN_ID
+    image_start_token_id: int = IMAGE_START_TOKEN_ID
+    image_end_token_id: int = IMAGE_END_TOKEN_ID
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_heads
+
+    @property
+    def position_side(self) -> int:
+        return self.max_image_size // self.patch_size
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -65,6 +94,7 @@ class ModelConfig:
     dfly_target_layers: tuple[int, ...] = ()
     dfly_mask_token_id: int = 120009
     dfly_intermediate_size: int = 9216
+    vision: VisionConfig | None = None
 
     @classmethod
     def load(cls, snapshot: str | Path) -> "ModelConfig":
@@ -132,6 +162,25 @@ class ModelConfig:
             dfly_target_layers=tuple(int(x) for x in raw.get("dfly_target_kv_layers", ())),
             dfly_mask_token_id=int(raw.get("dfly_mask_token_id", 120009)),
             dfly_intermediate_size=9216,
+            vision=(
+                VisionConfig(
+                    hidden_size=int(vc["hidden_size"]),
+                    num_layers=int(vc["num_hidden_layers"]),
+                    num_heads=int(vc["num_attention_heads"]),
+                    intermediate_size=int(vc["intermediate_size"]),
+                    eps=float(vc.get("rms_norm_eps", 1e-5)),
+                    patch_size=int(vc["patch_size"]),
+                    merge_size=int(vc["spatial_merge_size"]),
+                    max_image_size=int(vc["max_image_size"]),
+                    out_hidden_size=int(vc["out_hidden_size"]),
+                    image_token_id=int(raw.get("image_token_id", IMAGE_TOKEN_ID)),
+                    image_newline_token_id=int(raw.get("image_newline_token_id", IMAGE_NEWLINE_TOKEN_ID)),
+                    image_start_token_id=int(raw.get("image_start_token_id", IMAGE_START_TOKEN_ID)),
+                    image_end_token_id=int(raw.get("image_end_token_id", IMAGE_END_TOKEN_ID)),
+                )
+                if (vc := raw.get("vision_config")) is not None
+                else None
+            ),
         )
 
     @property

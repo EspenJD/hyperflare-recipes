@@ -357,8 +357,9 @@ def _rope_kernel(
     x_ptr, out_ptr, pos_ptr, inv_ptr,
     sxn, sxh, H,
     PASS: tl.constexpr, PB: tl.constexpr, HALF: tl.constexpr, BLOCK: tl.constexpr,
+    IS_MROPE: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     n = pid // H
     h = pid % H
     base = x_ptr + n * sxn + h * sxh
@@ -368,7 +369,11 @@ def _rope_kernel(
         tl.store(ob + k, tl.load(base + k, mask=k < PASS), mask=k < PASS)
     j = tl.arange(0, BLOCK)
     m = j < HALF
-    p = tl.load(pos_ptr + n).to(tl.float32)
+    if IS_MROPE:
+        plane = tl.where((j < 30) & ((j % 3) == 1), 1, tl.where((j < 30) & ((j % 3) == 2), 2, 0))
+        p = tl.load(pos_ptr + n * 3 + plane, mask=m, other=0).to(tl.float32)
+    else:
+        p = tl.load(pos_ptr + n).to(tl.float32)
     f = p * tl.load(inv_ptr + j, mask=m, other=0.0)
     c = libdevice.cos(f).to(tl.bfloat16).to(tl.float32)
     s = libdevice.sin(f).to(tl.bfloat16).to(tl.float32)
@@ -387,6 +392,7 @@ def rope_interleaved_fp16(x: torch.Tensor, pos: torch.Tensor, inv_freq: torch.Te
         _rope_kernel[(N * H,)](
             x3, out, pos, inv_freq, x3.stride(0), x3.stride(1), H,
             PASS=0, PB=1, HALF=d // 2, BLOCK=triton.next_power_of_2(d // 2),
+            IS_MROPE=(pos.ndim == 2),
             num_warps=2, **_MATH,
         )
     return out.squeeze(1) if squeeze else out
@@ -403,6 +409,7 @@ def rope_tail_fp16(x: torch.Tensor, pos: torch.Tensor, inv_freq: torch.Tensor, r
             x3, out, pos, inv_freq, x3.stride(0), x3.stride(1), H,
             PASS=pass_d, PB=triton.next_power_of_2(max(pass_d, 1)),
             HALF=rope_dim // 2, BLOCK=triton.next_power_of_2(rope_dim // 2),
+            IS_MROPE=(pos.ndim == 2),
             num_warps=2, **_MATH,
         )
     return out.squeeze(1) if squeeze else out
@@ -1711,6 +1718,7 @@ def _qkvg_post_proj_kernel(
     O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr, O4: tl.constexpr, O5: tl.constexpr,
     HAS_TK: tl.constexpr,
     BLOCK: tl.constexpr,
+    IS_MROPE: tl.constexpr = False,
 ):
     r = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
@@ -1736,7 +1744,11 @@ def _qkvg_post_proj_kernel(
         # k_pe interleaved RoPE: [O2..O3)
         HALF: tl.constexpr = (O3 - O2) // 2
         m = offs < HALF
-        p = tl.load(pos_ptr + r).to(tl.float32)
+        if IS_MROPE:
+            plane = tl.where((offs < 30) & ((offs % 3) == 1), 1, tl.where((offs < 30) & ((offs % 3) == 2), 2, 0))
+            p = tl.load(pos_ptr + r * 3 + plane, mask=m, other=0).to(tl.float32)
+        else:
+            p = tl.load(pos_ptr + r).to(tl.float32)
         inv = tl.load(inv_ptr + offs, mask=m, other=0.0).to(tl.float32)
         ang = p * inv
         c = libdevice.cos(ang).to(tl.bfloat16).to(tl.float32)
@@ -1788,7 +1800,7 @@ def qkvg_post_proj_fp16(
             q_resid, ckv, k_pe, tk,
             qkvg.stride(0), eps,
             O1=o1, O2=o2, O3=o3, O4=o4, O5=o5,
-            HAS_TK=has_tk, BLOCK=BLOCK, num_warps=4, **_MATH,
+            HAS_TK=has_tk, BLOCK=BLOCK, IS_MROPE=(pos.ndim == 2), num_warps=4, **_MATH,
         )
     return q_resid, ckv, k_pe, (tk if has_tk else None)
 
@@ -1797,7 +1809,7 @@ def qkvg_post_proj_fp16(
 def _q_split_rope_transpose_kernel(
     q_ptr, pos_ptr, inv_ptr, nope_ht_ptr, pe_ptr,
     T, H: tl.constexpr, NOPE: tl.constexpr, NOPE_B: tl.constexpr,
-    ROPE: tl.constexpr, HALF_B: tl.constexpr,
+    ROPE: tl.constexpr, HALF_B: tl.constexpr, IS_MROPE: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
@@ -1814,7 +1826,11 @@ def _q_split_rope_transpose_kernel(
     HALF: tl.constexpr = ROPE // 2
     r_offs = tl.arange(0, HALF_B)
     rm = r_offs < HALF
-    p = tl.load(pos_ptr + t).to(tl.float32)
+    if IS_MROPE:
+        plane = tl.where((r_offs < 30) & ((r_offs % 3) == 1), 1, tl.where((r_offs < 30) & ((r_offs % 3) == 2), 2, 0))
+        p = tl.load(pos_ptr + t * 3 + plane, mask=rm, other=0).to(tl.float32)
+    else:
+        p = tl.load(pos_ptr + t).to(tl.float32)
     inv = tl.load(inv_ptr + r_offs, mask=rm, other=0.0).to(tl.float32)
     ang = p * inv
     c = libdevice.cos(ang).to(tl.bfloat16).to(tl.float32)
@@ -1843,6 +1859,7 @@ def q_split_rope_transpose_fp16(
             q, pos, inv_freq, q_nope_ht, q_pe,
             T, H=H, NOPE=nope, NOPE_B=triton.next_power_of_2(nope),
             ROPE=rope, HALF_B=triton.next_power_of_2(rope // 2),
+            IS_MROPE=(pos.ndim == 2),
             num_warps=4, **_MATH,
         )
     return q_nope_ht, q_pe
@@ -1986,3 +2003,42 @@ def engram_hash_unpack_norm_bf16(
             num_warps=2, **_MATH,
         )
     return out.view(t_len, local_heads * d)
+
+
+@triton.jit
+def _update_idx_tail_rope_kernel(
+    tail_ptr, rope_ptr, row_ptr, pos_ptr, wmask_ptr,
+    T, IS_3D: tl.constexpr, TAIL_SLOTS: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    if t < T:
+        if tl.load(wmask_ptr + t) != 0:
+            row = tl.load(row_ptr + t).to(tl.int64)
+            slot = tl.load(pos_ptr + t).to(tl.int64) % TAIL_SLOTS
+            dst = tail_ptr + (row * TAIL_SLOTS + slot) * 3
+            if IS_3D:
+                tl.store(dst + 0, tl.load(rope_ptr + t * 3 + 0))
+                tl.store(dst + 1, tl.load(rope_ptr + t * 3 + 1))
+                tl.store(dst + 2, tl.load(rope_ptr + t * 3 + 2))
+            else:
+                v = tl.load(rope_ptr + t)
+                tl.store(dst + 0, v)
+                tl.store(dst + 1, v)
+                tl.store(dst + 2, v)
+
+
+def update_idx_tail_rope(
+    idx_tail_rope: torch.Tensor,
+    rope_pos: torch.Tensor,
+    safe_row: torch.Tensor,
+    safe_pos: torch.Tensor,
+    write_mask_i8: torch.Tensor,
+) -> None:
+    """Race-free masked write of 3D or 1D rotary positions into per-request idx_tail_rope ring."""
+    T = safe_pos.shape[0]
+    tail_slots = idx_tail_rope.shape[1]
+    with torch.cuda.device(idx_tail_rope.device):
+        _update_idx_tail_rope_kernel[(T,)](
+            idx_tail_rope, rope_pos, safe_row, safe_pos, write_mask_i8,
+            T, IS_3D=(rope_pos.ndim == 2), TAIL_SLOTS=tail_slots, num_warps=1,
+        )

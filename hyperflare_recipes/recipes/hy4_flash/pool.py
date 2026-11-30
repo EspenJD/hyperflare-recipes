@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paged Q8-H32/INT8 indexed-MLA KV cache (~1.23M tokens) and continuation state for Hy4-flash."""
+"""Paged Q8-H32/INT8 indexed-MLA KV cache (~1.1-1.2M tokens) and continuation state for Hy4-flash."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import torch
 
+from hyperflare_recipes.components.paged_batch import ROTARY_OFFSET
 from hyperflare_recipes.components.paged_state import PagedStateStorage
 from ignition.components.state import StateLayout
 
@@ -31,7 +32,7 @@ def page_bytes(config: ModelConfig) -> int:
     return sum(shape[0] for _, shape in page_specs(config))
 
 
-def continuation_layout(config: ModelConfig) -> StateLayout:
+def continuation_layout(config: ModelConfig, *, vision: bool = False) -> StateLayout:
     """Per-request state: 30 sliding rings + 12 idx_tail rings + 12 indexed partial pages + Engram history."""
     regions = []
     w = config.sliding_window
@@ -47,12 +48,17 @@ def continuation_layout(config: ModelConfig) -> StateLayout:
         ("consumed_tokens", (1,), torch.int64),
         ("engram_history", (config.engram_max_ngram - 1,), torch.int64),
     ))
+    if vision:
+        regions.extend((
+            ("idx_tail_rope", (IDX_TAIL_SLOTS, 3), torch.int64),
+            (ROTARY_OFFSET, (1,), torch.int64),
+        ))
     if config.has_dfly:
         regions.extend((
             ("dfly_snaps", (config.dfly_num_layers, config.index_candidate_topk), torch.int32),
             ("dfly_valid", (1,), torch.int32),
         ))
-    return StateLayout.from_specs(regions)
+    return StateLayout.from_specs(regions, rotary_region=ROTARY_OFFSET if vision else None)
 
 
 @dataclass(frozen=True)
@@ -66,10 +72,12 @@ class ContinuationPool(PagedStateStorage):
         slots: int,
         pages: int,
         device,
+        *,
+        vision: bool = False,
         **kwargs,
     ) -> "ContinuationPool":
         backing = PagedStateStorage.allocate(
-            continuation_layout(config),
+            continuation_layout(config, vision=vision),
             page_specs(config),
             slots,
             pages,
@@ -101,6 +109,12 @@ class ContinuationPool(PagedStateStorage):
     def idx_tail(self, layer: int) -> torch.Tensor:
         """Return per-state-row (IDX_TAIL_SLOTS, index_head_dim) FP16 token-key ring."""
         return self.reserved_region(f"layer{layer}.idx_tail")
+
+    @property
+    def idx_tail_rope(self) -> torch.Tensor | None:
+        if not any(r.name == "idx_tail_rope" for r in self.layout.regions):
+            return None
+        return self.reserved_region("idx_tail_rope")
 
     def sliding_ring(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return per-state-row (win_ckv, win_kpe) ring tensors for a sliding layer."""

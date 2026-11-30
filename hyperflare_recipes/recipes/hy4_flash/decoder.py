@@ -13,7 +13,7 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.resume import PreparedResumeState
 
 from .attention import PreparedAttention
-from .config import ModelConfig, PAGE_TOKENS
+from .config import IMAGE_NEWLINE_TOKEN_ID, IMAGE_TOKEN_ID, ModelConfig, PAGE_TOKENS
 from .engram import PreparedEngram, build_ngram_windows, commit_engram_history
 from .moe import (
     EXL3CoopScratch,
@@ -25,6 +25,7 @@ from .triton_ops import (
     ihc_apply_add,
     ihc_norm_apply_add_fp32,
     ihc_pre_norm,
+    update_idx_tail_rope,
 )
 from .weights import ModelWeights
 
@@ -45,9 +46,11 @@ class StepMeta:
     g_in_page: torch.Tensor
     g_start_pos: torch.Tensor
     own_g: torch.Tensor
+    rope_pos: torch.Tensor
+    g_start_rope_pos: torch.Tensor
 
     @classmethod
-    def build(cls, metadata, config: ModelConfig, mode: str) -> "StepMeta":
+    def build(cls, metadata, config: ModelConfig, mode: str, pool=None) -> "StepMeta":
         from .pool import IDX_TAIL_SLOTS
 
         pos = metadata.positions.to(torch.int64)
@@ -75,11 +78,52 @@ class StepMeta:
         g_in_page = off_in_page // r
         own_g = safe_pos // r
         g_start_pos = own_g * r
+
+        rp = getattr(metadata, "rotary_positions", None)
+        tail_rope = pool.idx_tail_rope if pool is not None else None
+        if rp is not None and rp.ndim == 2 and rp.shape[1] == 3:
+            rope_pos = torch.where(live[:, None], rp.to(torch.int64), 0).contiguous()
+            if tail_rope is not None:
+                prev_slot = (safe_pos - (r - 1)).clamp_min(0) % IDX_TAIL_SLOTS
+                prev_g = tail_rope[safe_row, prev_slot]
+                t_ar = torch.arange(pos.shape[0], device=pos.device)
+                in_chunk = t_ar >= (r - 1)
+                g_start_rope_pos = torch.where(
+                    in_chunk[:, None],
+                    rope_pos[(t_ar - (r - 1)).clamp_min(0)],
+                    prev_g,
+                ).contiguous()
+                update_idx_tail_rope(tail_rope, rope_pos, safe_row, safe_pos, idx_write_live_i8)
+            else:
+                g_start_rope_pos = g_start_pos
+        elif rp is not None:
+            rp1 = rp.view(-1).to(torch.int64)
+            rope_pos = torch.where(live, rp1, 0).contiguous()
+            if tail_rope is not None:
+                prev_slot = (safe_pos - (r - 1)).clamp_min(0) % IDX_TAIL_SLOTS
+                prev_g = tail_rope[safe_row, prev_slot]
+                if mode == "verify":
+                    t_ar = torch.arange(pos.shape[0], device=pos.device)
+                    beg = metadata.query_start_loc.to(torch.int64).index_select(0, req_idx)
+                    in_chunk = (t_ar - beg) >= (r - 1)
+                    in_val = rope_pos[(t_ar - (r - 1)).clamp_min(0)][:, None].expand(-1, 3)
+                    g_start_rope_pos = torch.where(in_chunk[:, None], in_val, prev_g).contiguous()
+                else:
+                    g_start_rope_pos = prev_g.contiguous()
+                    update_idx_tail_rope(tail_rope, rope_pos, safe_row, safe_pos, idx_write_live_i8)
+            else:
+                delta = rope_pos - safe_pos
+                g_start_rope_pos = (g_start_pos + delta).clamp_min(0)
+        else:
+            rope_pos = safe_pos
+            g_start_rope_pos = g_start_pos
+
         return cls(
             pos=pos, live=live, live_i8=live_i8, safe_pos=safe_pos, safe_row=safe_row,
             pf_write_live=pf_write_live, idx_write_live_i8=idx_write_live_i8,
             valid_page=valid_page, valid_kpool=valid_kpool, safe_page=safe_page, g_in_page=g_in_page,
             g_start_pos=g_start_pos, own_g=own_g,
+            rope_pos=rope_pos, g_start_rope_pos=g_start_rope_pos,
         )
 
 
@@ -261,6 +305,7 @@ class PreparedDecoder:
         mode: str,
         verify_width: int = 1,
         snap_layers: tuple[int, ...] = (),
+        vision_state=None,
         runtime=None,
         vocabulary_runtime=None,
         engram_gather_runtime=None,
@@ -275,6 +320,7 @@ class PreparedDecoder:
         self.mode = mode
         self.verify_width = verify_width
         self.snap_layers = tuple(snap_layers)
+        self.vision_state = vision_state if mode == "prefill" else None
         self.auxiliary = None
         tokens = scratch.activations.shape[0]
         snap_set = set(self.snap_layers)
@@ -346,8 +392,13 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         c = self.config
+        engram_tokens = (
+            torch.where(metadata.token_ids == IMAGE_NEWLINE_TOKEN_ID, IMAGE_TOKEN_ID, metadata.token_ids)
+            if self.vision_state is not None
+            else metadata.token_ids
+        )
         ngram_ids = build_ngram_windows(
-            metadata.token_ids,
+            engram_tokens,
             metadata,
             self.pool.engram_history,
             mode=self.mode,
@@ -356,15 +407,17 @@ class PreparedDecoder:
         )
 
         emb = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
+        if self.vision_state is not None:
+            self.vision_state.inject(metadata, emb)
         streams = emb.float().unsqueeze(1).expand(-1, c.hc_mult, -1).contiguous()
 
-        step_meta = StepMeta.build(metadata, c, self.mode)
+        step_meta = StepMeta.build(metadata, c, self.mode, self.pool)
         for layer in self.layers:
             streams = layer(streams, metadata, ngram_ids, step_meta)
 
         if self.mode != "verify":
             commit_engram_history(
-                metadata.token_ids,
+                engram_tokens,
                 metadata,
                 self.pool.engram_history,
                 mode=self.mode,
