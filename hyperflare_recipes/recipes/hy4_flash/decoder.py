@@ -197,6 +197,7 @@ class PreparedLayer:
         runtime=None,
         engram_gather_runtime=None,
         shared_reduce=None,
+        shared_lat_reduce=None,
         shared_engram_gather=None,
         coordinator=None,
         session=None,
@@ -263,7 +264,7 @@ class PreparedLayer:
                 tokens,
                 coop_scratch,
                 runtime=runtime,
-                shared_reduce=shared_reduce,
+                shared_reduce=shared_lat_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp",
@@ -336,6 +337,7 @@ class PreparedDecoder:
 
         dev = weights.embedding.device
         shared_reduce = None
+        shared_lat_reduce = None
         if runtime is not None and runtime.world_size > 1:
             r_src = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
             r_dst = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
@@ -343,6 +345,12 @@ class PreparedDecoder:
                 r_src, r_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
             )
             shared_reduce.functional(session=session)
+            l_src = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
+            l_dst = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
+            shared_lat_reduce = PreparedAllReduce(
+                l_src, l_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
+            )
+            shared_lat_reduce.functional(session=session)
         shared_engram_gather = None
         if engram_gather_runtime is not None and engram_gather_runtime.world_size > 1 and weights.engrams:
             first_eng = next(iter(weights.engrams.values()))
@@ -368,6 +376,7 @@ class PreparedDecoder:
                 runtime=runtime,
                 engram_gather_runtime=engram_gather_runtime,
                 shared_reduce=shared_reduce,
+                shared_lat_reduce=shared_lat_reduce,
                 shared_engram_gather=shared_engram_gather,
                 coordinator=coordinator,
                 session=session,

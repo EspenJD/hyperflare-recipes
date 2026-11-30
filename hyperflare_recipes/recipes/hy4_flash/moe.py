@@ -76,16 +76,28 @@ class EXL3CoopScratch:
         ext = _ext()
         self.prefill_max_tokens = prefill_max_tokens
         if prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
-            max_c = min(int(ext.exl3_moe_max_concurrency(device.index)), 16)
-            self.pf_temp_g = persistent_zeros((max_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
-            self.pf_temp_u = persistent_zeros((max_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
-            self.pf_inter_g = persistent_zeros((max_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
-            self.pf_inter_u = persistent_zeros((max_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+            max_c = int(ext.exl3_moe_max_concurrency(device.index))
+            self.pf_mte = min(prefill_max_tokens, 1024)
+            self.pf_temp_g = persistent_zeros((max_c, self.pf_mte, hi), dtype=torch.float16, device=device)
+            self.pf_temp_u = persistent_zeros((max_c, self.pf_mte, hi), dtype=torch.float16, device=device)
+            self.pf_inter_g = persistent_zeros((max_c, self.pf_mte, local_inter), dtype=torch.float16, device=device)
+            self.pf_inter_u = persistent_zeros((max_c, self.pf_mte, local_inter), dtype=torch.float16, device=device)
+            if prefill_max_tokens > self.pf_mte:
+                self.pf_ov_c = min(max_c, 8)
+                self.pf_ov_temp_g = persistent_zeros((self.pf_ov_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
+                self.pf_ov_temp_u = persistent_zeros((self.pf_ov_c, prefill_max_tokens, hi), dtype=torch.float16, device=device)
+                self.pf_ov_inter_g = persistent_zeros((self.pf_ov_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+                self.pf_ov_inter_u = persistent_zeros((self.pf_ov_c, prefill_max_tokens, local_inter), dtype=torch.float16, device=device)
+            else:
+                self.pf_ov_c = 0
+                self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = None
             self.pf_out_scratch = persistent_zeros((prefill_max_tokens * topk, hi), dtype=torch.float32, device=device)
             self.pf_locks = persistent_zeros((int(ext.exl3_moe_locks_ints()),), dtype=torch.int32, device=device)
             self.has_grouped_prefill = True
         else:
+            self.pf_mte = 0
             self.pf_temp_g = self.pf_temp_u = self.pf_inter_g = self.pf_inter_u = None
+            self.pf_ov_temp_g = self.pf_ov_temp_u = self.pf_ov_inter_g = self.pf_ov_inter_u = None
             self.pf_out_scratch = self.pf_locks = None
             self.has_grouped_prefill = False
 
@@ -93,6 +105,8 @@ class EXL3CoopScratch:
         out = [self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out]
         if self.has_grouped_prefill:
             out.extend([self.pf_temp_g, self.pf_temp_u, self.pf_inter_g, self.pf_inter_u, self.pf_out_scratch, self.pf_locks])
+            if self.pf_ov_temp_g is not None:
+                out.extend([self.pf_ov_temp_g, self.pf_ov_temp_u, self.pf_ov_inter_g, self.pf_ov_inter_u])
         return out
 
 
@@ -177,10 +191,10 @@ class PreparedEXL3MoE:
                 self.reduce = shared_reduce
             else:
                 device = self.router_w.device
-                src = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
-                dst = torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device)
+                src = torch.zeros((tokens, config.routed_hidden), dtype=torch.bfloat16, device=device)
+                dst = torch.zeros((tokens, config.routed_hidden), dtype=torch.bfloat16, device=device)
                 self.reduce = PreparedAllReduce(
-                    src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+                    src, dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
                 )
                 self.reduce.functional(session=session)
         else:
@@ -225,26 +239,31 @@ class PreparedEXL3MoE:
         out_scratch = cs.pf_out_scratch[:a_total]
         kf = float(ex.K)
 
-        # Optimal SM120 grouped tiers: 2-tier (m32 + m64) for >=1024 cuts launches & boosts 4096 prefill +20%
+        pf_mte = cs.pf_mte
+        hi_fast = min(t_len, pf_mte)
         if t_len >= 1024:
-            tiers = ((1, t_len, 64),)
+            tiers = ((1, hi_fast, 64, False),)
         elif t_len >= 64:
-            tiers = ((1, 20, 16), (21, 48, 32), (49, t_len, 64))
+            tiers = ((1, 20, 16, False), (21, 48, 32, False), (49, hi_fast, 64, False))
         else:
-            tiers = ((1, t_len, 16),)
-        for lo, hi, mt in tiers:
-            if lo > t_len:
+            tiers = ((1, hi_fast, 16, False),)
+        if t_len > pf_mte and cs.pf_ov_temp_g is not None:
+            tiers = (*tiers, (pf_mte + 1, t_len, 64, True))
+        for lo, hi, mt, use_ov in tiers:
+            if lo > t_len or lo > hi:
                 continue
+            tg, tu, ig, iu = (
+                (cs.pf_ov_temp_g, cs.pf_ov_temp_u, cs.pf_ov_inter_g, cs.pf_ov_inter_u)
+                if use_ov else
+                (cs.pf_temp_g, cs.pf_temp_u, cs.pf_inter_g, cs.pf_inter_u)
+            )
             ext.exl3_moe(
                 lat_in,
                 out_f32,
                 expert_count,
                 token_sorted,
                 weight_sorted,
-                cs.pf_temp_g,
-                cs.pf_temp_u,
-                cs.pf_inter_g,
-                cs.pf_inter_u,
+                tg, tu, ig, iu,
                 0,  # MOE_ACT_SILU
                 kf, kf, kf,
                 ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
@@ -252,7 +271,7 @@ class PreparedEXL3MoE:
                 ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
                 False, True, False, True, False, True,
                 self.act_limit,
-                -1,  # num_active unknown -> max co-resident groups
+                cs.pf_ov_c if use_ov else -1,  # wide groups (23 SMs/expert) for >1024 heavy hitters
                 out_scratch,
                 expert_start,
                 lo,
@@ -330,9 +349,7 @@ class PreparedEXL3MoE:
                 chunks.append(cs.out[:n].to(torch.float16).clone())
             routed_lat = torch.cat(chunks, dim=0)
 
-        partial = torch.addmm(sh_out, routed_lat, self.latent_out.t())
         if self.sharded:
-            combined = self.reduce(partial.to(torch.bfloat16))
-        else:
-            combined = partial
+            routed_lat = self.reduce(routed_lat.to(torch.bfloat16)).to(torch.float16)
+        combined = torch.addmm(sh_out, routed_lat, self.latent_out.t())
         return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined

@@ -301,7 +301,9 @@ class ModelWeights:
                     layer["router_w"] = to_dev(read_cpu(f"{m}.gate.weight"), torch.float16)
                     layer["router_bias"] = to_dev(read_cpu(f"{m}.gate.e_score_correction_bias"), torch.float32)
                     layer["latent_out"] = to_dev(read_cpu(f"{m}.routed_expert_up_proj.weight"), torch.float16)
-                    s0, s1 = config.shared_intermediate_range(shard)
+                    # Replicate tiny shared_experts (1536 inter) on both TP2 ranks so MoE all-reduces
+                    # 1536-dim routed_lat before latent_out (2x smaller PCIe payload + overlaps sh_mlp!).
+                    s0, s1 = 0, config.moe_intermediate * config.num_shared_experts
                     layer["sh_inter"] = s1 - s0
                     layer["sh_gu_lat"] = to_dev(
                         torch.cat(

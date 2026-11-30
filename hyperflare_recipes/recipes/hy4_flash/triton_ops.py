@@ -184,6 +184,39 @@ def _ihc_mix_norm_split_kernel(
     tl.store(out_ptr + r * D + offs, (acc * inv_y * w).to(tl.float16), mask=m)
 
 
+
+@triton.jit
+def _ihc_ss_mix_norm_kernel(
+    raw_ptr, s_ptr, scale_ptr, base_ptr, ln_w_ptr, post_ptr, out_ptr,
+    rms_eps, hc_eps, mag,
+    D: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Single-pass FP32 sum-of-squares + 4-stream iHC mix + RMSNorm for prefill (R > 64)."""
+    r = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    m = offs < D
+    s0 = tl.load(s_ptr + (r * H + 0) * D + offs, mask=m, other=0.0)
+    s1 = tl.load(s_ptr + (r * H + 1) * D + offs, mask=m, other=0.0)
+    s2 = tl.load(s_ptr + (r * H + 2) * D + offs, mask=m, other=0.0)
+    s3 = tl.load(s_ptr + (r * H + 3) * D + offs, mask=m, other=0.0)
+    ss = tl.sum(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3, axis=0)
+    inv = libdevice.rsqrt(ss / (H * D) + rms_eps)
+    sc0 = tl.load(scale_ptr)
+    sc1 = tl.load(scale_ptr + 1)
+    hh = tl.arange(0, H)
+    t_post = tl.load(raw_ptr + r * (2 * H) + H + hh) * inv * sc1 + tl.load(base_ptr + H + hh)
+    tl.store(post_ptr + r * H + hh, mag * _sigmoid(t_post) + hc_eps)
+    p0 = _sigmoid(tl.load(raw_ptr + r * (2 * H) + 0) * inv * sc0 + tl.load(base_ptr + 0)) + hc_eps
+    p1 = _sigmoid(tl.load(raw_ptr + r * (2 * H) + 1) * inv * sc0 + tl.load(base_ptr + 1)) + hc_eps
+    p2 = _sigmoid(tl.load(raw_ptr + r * (2 * H) + 2) * inv * sc0 + tl.load(base_ptr + 2)) + hc_eps
+    p3 = _sigmoid(tl.load(raw_ptr + r * (2 * H) + 3) * inv * sc0 + tl.load(base_ptr + 3)) + hc_eps
+    acc = p0 * s0 + p1 * s1 + p2 * s2 + p3 * s3
+    ms_y = tl.sum(acc * acc, axis=0) / D
+    inv_y = libdevice.rsqrt(ms_y + rms_eps)
+    w = tl.load(ln_w_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + r * D + offs, (acc * inv_y * w).to(tl.float16), mask=m)
+
+
 def ihc_pre_norm(
     streams: torch.Tensor,
     fn: torch.Tensor,
@@ -216,6 +249,18 @@ def ihc_pre_norm(
                 ss_part, dots_part, flat, scale, base, ln_weight, post, out,
                 rms_eps, hc_eps, magnitude,
                 L=L, D=D, H=H, SPLIT_L=SPLIT_L, BLOCK=BLOCK, num_warps=8 if R >= 32 else 4, **_MATH,
+            )
+        elif H == 4:
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = True
+            try:
+                raw = torch.mm(flat, fn.t())
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            _ihc_ss_mix_norm_kernel[(R,)](
+                raw, flat, scale, base, ln_weight, post, out,
+                rms_eps, hc_eps, magnitude,
+                D=D, H=H, BLOCK=BLOCK, num_warps=8, **_MATH,
             )
         else:
             ms = torch.empty((R,), dtype=torch.float32, device=streams.device)
@@ -1607,7 +1652,9 @@ def _paged_dsa_mla_prefill_bh32_split256_kernel(
     ql1 = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc1[None, :], mask=hm[:, None], other=0.0)
     q_pe = tl.load(qp_ptr + t * sqp_t + h_offs[:, None] * sqp_h + dr[None, :], mask=hm[:, None], other=0.0)
 
-    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale = sm_scale * LOG2E
+    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32) * LOG2E
     l_i = tl.full((BH,), 1.0, tl.float32)
     acc0 = tl.zeros((BH, HALF_C), tl.float32)
     acc1 = tl.zeros((BH, HALF_C), tl.float32)
@@ -1639,13 +1686,13 @@ def _paged_dsa_mla_prefill_bh32_split256_kernel(
 
             sc = tl.dot(ql0, tl.trans(kc0), out_dtype=tl.float32)
             sc = tl.dot(ql1, tl.trans(kc1), acc=sc, out_dtype=tl.float32)
-            sc = tl.dot(q_pe, tl.trans(kp_v), acc=sc, out_dtype=tl.float32) * sm_scale
+            sc = tl.dot(q_pe, tl.trans(kp_v), acc=sc, out_dtype=tl.float32) * qk_scale
             sc = tl.where(valid[None, :], sc, float("-inf"))
 
             m_blk = tl.max(sc, axis=1)
             m_new = tl.maximum(m_i, m_blk)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.where(valid[None, :], tl.exp(sc - m_new[:, None]), 0.0)
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.where(valid[None, :], tl.math.exp2(sc - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             pf16 = p.to(tl.float16)
             acc0 = acc0 * alpha[:, None] + tl.dot(pf16, kc0, out_dtype=tl.float32)
@@ -1681,7 +1728,7 @@ def paged_dsa_mla_flash_attn(
     out = out_ht.transpose(0, 1)
     if T >= 128:
         BH = 32 if H >= 32 else 16
-        BK = 32
+        BK = 64 if BH == 32 else 32
         with torch.cuda.device(q_lat.device):
             if BH == 32:
                 _paged_dsa_mla_prefill_bh32_split256_kernel[(T, triton.cdiv(H, BH))](
