@@ -880,6 +880,105 @@ def _mla_combine_sinks_kernel(
     tl.store(out_ptr + t * sout_t + h * sout_h + dc, (acc / denom).to(tl.float16))
 
 
+
+@triton.jit
+def _sliding_mla_prefill_bh32_split256_kernel(
+    ql_ptr, qp_ptr, ckv_ptr, kpe_ptr,
+    win_ckv_ptr, win_kpe_ptr, sinks_ptr,
+    rows_ptr, starts_ptr, qstart_ptr, req_ptr, pos_ptr, live_ptr,
+    out_ptr,
+    sql_t, sql_h, sqp_t, sqp_h,
+    sout_t, sout_h,
+    wc_s0, wc_s1, wp_s0, wp_s1,
+    sm_scale,
+    H: tl.constexpr, W: tl.constexpr,
+    D_C: tl.constexpr, D_R: tl.constexpr,
+    BH: tl.constexpr, BK: tl.constexpr,
+    HAS_CHUNK_KEYS: tl.constexpr,
+):
+    """Bit-exact BH=32 split-256 prefill FlashMLA: halves KV traffic across all 32 TP2 heads."""
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    h_offs = hb * BH + tl.arange(0, BH)
+    hm = h_offs < H
+    HALF_C: tl.constexpr = D_C // 2
+    dc0 = tl.arange(0, HALF_C)
+    dc1 = HALF_C + dc0
+    dr = tl.arange(0, D_R)
+
+    if tl.load(live_ptr + t) == 0:
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc0[None, :], tl.zeros((BH, HALF_C), tl.float16), mask=hm[:, None])
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc1[None, :], tl.zeros((BH, HALF_C), tl.float16), mask=hm[:, None])
+        return
+
+    req = tl.load(req_ptr + t).to(tl.int64)
+    row = tl.load(rows_ptr + req).to(tl.int64)
+    pos = tl.load(pos_ptr + t).to(tl.int64)
+    req_start = tl.load(starts_ptr + req).to(tl.int64)
+    req_base = tl.load(qstart_ptr + req).to(tl.int64)
+
+    win_lo = tl.maximum(pos - (W - 1), 0)
+    win_len = pos - win_lo + 1
+    total_tiles = tl.cdiv(win_len, BK)
+
+    ql0 = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc0[None, :], mask=hm[:, None], other=0.0)
+    ql1 = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc1[None, :], mask=hm[:, None], other=0.0)
+    q_pe = tl.load(qp_ptr + t * sqp_t + h_offs[:, None] * sqp_h + dr[None, :], mask=hm[:, None], other=0.0)
+
+    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32)
+    l_i = tl.full((BH,), 1.0, tl.float32)
+    acc0 = tl.zeros((BH, HALF_C), tl.float32)
+    acc1 = tl.zeros((BH, HALF_C), tl.float32)
+
+    for tile in range(0, total_tiles):
+        kp = win_lo + tile * BK + tl.arange(0, BK).to(tl.int64)
+        km = kp <= pos
+        if HAS_CHUNK_KEYS:
+            in_chunk = km & (kp >= req_start)
+            in_ring = km & (kp < req_start)
+            c_idx = tl.where(in_chunk, req_base + (kp - req_start), 0)
+            r_slot = tl.where(in_ring, kp % W, 0)
+            kc0 = tl.where(
+                in_chunk[:, None],
+                tl.load(ckv_ptr + c_idx[:, None] * D_C + dc0[None, :], mask=in_chunk[:, None], other=0.0),
+                tl.load(win_ckv_ptr + row * wc_s0 + r_slot[:, None] * wc_s1 + dc0[None, :], mask=in_ring[:, None], other=0.0),
+            )
+            kc1 = tl.where(
+                in_chunk[:, None],
+                tl.load(ckv_ptr + c_idx[:, None] * D_C + dc1[None, :], mask=in_chunk[:, None], other=0.0),
+                tl.load(win_ckv_ptr + row * wc_s0 + r_slot[:, None] * wc_s1 + dc1[None, :], mask=in_ring[:, None], other=0.0),
+            )
+            kp_v = tl.where(
+                in_chunk[:, None],
+                tl.load(kpe_ptr + c_idx[:, None] * D_R + dr[None, :], mask=in_chunk[:, None], other=0.0),
+                tl.load(win_kpe_ptr + row * wp_s0 + r_slot[:, None] * wp_s1 + dr[None, :], mask=in_ring[:, None], other=0.0),
+            )
+        else:
+            r_slot = tl.where(km, kp % W, 0)
+            kc0 = tl.load(win_ckv_ptr + row * wc_s0 + r_slot[:, None] * wc_s1 + dc0[None, :], mask=km[:, None], other=0.0)
+            kc1 = tl.load(win_ckv_ptr + row * wc_s0 + r_slot[:, None] * wc_s1 + dc1[None, :], mask=km[:, None], other=0.0)
+            kp_v = tl.load(win_kpe_ptr + row * wp_s0 + r_slot[:, None] * wp_s1 + dr[None, :], mask=km[:, None], other=0.0)
+
+        sc = tl.dot(ql0, tl.trans(kc0), out_dtype=tl.float32)
+        sc = tl.dot(ql1, tl.trans(kc1), acc=sc, out_dtype=tl.float32)
+        sc = tl.dot(q_pe, tl.trans(kp_v), acc=sc, out_dtype=tl.float32) * sm_scale
+        sc = tl.where(km[None, :], sc, float("-inf"))
+
+        m_blk = tl.max(sc, axis=1)
+        m_new = tl.maximum(m_i, m_blk)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(km[None, :], tl.exp(sc - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        pf16 = p.to(tl.float16)
+        acc0 = acc0 * alpha[:, None] + tl.dot(pf16, kc0, out_dtype=tl.float32)
+        acc1 = acc1 * alpha[:, None] + tl.dot(pf16, kc1, out_dtype=tl.float32)
+        m_i = m_new
+
+    inv_l = 1.0 / l_i[:, None]
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc0[None, :], (acc0 * inv_l).to(tl.float16), mask=hm[:, None])
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc1[None, :], (acc1 * inv_l).to(tl.float16), mask=hm[:, None])
+
+
 def sliding_mla_flash_attn(
     q_lat: torch.Tensor,
     q_pe: torch.Tensor,
@@ -908,6 +1007,45 @@ def sliding_mla_flash_attn(
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
+        BH = 32 if H >= 32 else 16
+        BK = 32
+        with torch.cuda.device(q_lat.device):
+            if BH == 32:
+                _sliding_mla_prefill_bh32_split256_kernel[(T, triton.cdiv(H, BH))](
+                    q_lat, q_pe, ckv, k_pe,
+                    win_ckv, win_kpe, sinks,
+                    state_rows, starts, query_start_loc, requests, pos, live_i8,
+                    out,
+                    q_lat.stride(0), q_lat.stride(1),
+                    q_pe.stride(0), q_pe.stride(1),
+                    out.stride(0), out.stride(1),
+                    win_ckv.stride(0), win_ckv.stride(1),
+                    win_kpe.stride(0), win_kpe.stride(1),
+                    sm_scale,
+                    H=H, W=W, D_C=D_C, D_R=D_R,
+                    BH=BH, BK=BK,
+                    HAS_CHUNK_KEYS=has_chunk_keys,
+                    num_warps=8, num_stages=1,
+                )
+            else:
+                _sliding_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
+                    q_lat, q_pe, ckv, k_pe,
+                    win_ckv, win_kpe, sinks,
+                    state_rows, starts, query_start_loc, requests, pos, live_i8,
+                    out,
+                    q_lat.stride(0), q_lat.stride(1),
+                    q_pe.stride(0), q_pe.stride(1),
+                    out.stride(0), out.stride(1),
+                    win_ckv.stride(0), win_ckv.stride(1),
+                    win_kpe.stride(0), win_kpe.stride(1),
+                    sm_scale,
+                    H=H, W=W, D_C=D_C, D_R=D_R,
+                    BH=BH, BK=BK,
+                    HAS_CHUNK_KEYS=has_chunk_keys,
+                    num_warps=8, num_stages=1,
+                )
+        return out
+    if T > 32 and not has_chunk_keys:
         BH = 16
         BK = 32
         with torch.cuda.device(q_lat.device):
@@ -924,8 +1062,8 @@ def sliding_mla_flash_attn(
                 sm_scale,
                 H=H, W=W, D_C=D_C, D_R=D_R,
                 BH=BH, BK=BK,
-                HAS_CHUNK_KEYS=has_chunk_keys,
-                num_warps=8, num_stages=1,
+                HAS_CHUNK_KEYS=False,
+                num_warps=4, num_stages=3,
             )
         return out
 
@@ -1430,6 +1568,95 @@ def _paged_dsa_mla_prefill_direct_kernel(
     tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc[None, :], out, mask=hm[:, None])
 
 
+
+@triton.jit
+def _paged_dsa_mla_prefill_bh32_split256_kernel(
+    ql_ptr, qp_ptr,
+    ckv_q_ptr, ckv_s_ptr, kpe_q_ptr, kpe_s_ptr,
+    sinks_ptr,
+    bt_ptr, cand_ptr, live_ptr,
+    out_ptr,
+    sql_t, sql_h, sqp_t, sqp_h,
+    sout_t, sout_h, sbt_t, scand_t,
+    sm_scale, max_pages,
+    H: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+    D_C: tl.constexpr, D_R: tl.constexpr,
+    G_C: tl.constexpr, G_R: tl.constexpr,
+    N_CAND: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr,
+):
+    """Bit-exact BH=32 split-256 prefill FlashDSA-MLA: halves paged Q8 KV reads across 32 TP2 heads."""
+    t = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    h_offs = hb * BH + tl.arange(0, BH)
+    hm = h_offs < H
+    HALF_C: tl.constexpr = D_C // 2
+    HALF_G: tl.constexpr = G_C // 2
+    dc0 = tl.arange(0, HALF_C)
+    dc1 = HALF_C + dc0
+    dr = tl.arange(0, D_R)
+    dg0 = tl.arange(0, HALF_G)
+    dg1 = HALF_G + dg0
+    dgr = tl.arange(0, G_R)
+
+    if tl.load(live_ptr + t) == 0:
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc0[None, :], tl.zeros((BH, HALF_C), tl.float16), mask=hm[:, None])
+        tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc1[None, :], tl.zeros((BH, HALF_C), tl.float16), mask=hm[:, None])
+        return
+
+    ql0 = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc0[None, :], mask=hm[:, None], other=0.0)
+    ql1 = tl.load(ql_ptr + t * sql_t + h_offs[:, None] * sql_h + dc1[None, :], mask=hm[:, None], other=0.0)
+    q_pe = tl.load(qp_ptr + t * sqp_t + h_offs[:, None] * sqp_h + dr[None, :], mask=hm[:, None], other=0.0)
+
+    m_i = tl.load(sinks_ptr + h_offs, mask=hm, other=0.0).to(tl.float32)
+    l_i = tl.full((BH,), 1.0, tl.float32)
+    acc0 = tl.zeros((BH, HALF_C), tl.float32)
+    acc1 = tl.zeros((BH, HALF_C), tl.float32)
+
+    total_tiles = tl.cdiv(N_CAND, BK)
+    for tile in range(0, total_tiles):
+        c_idx = tile * BK + tl.arange(0, BK)
+        cm = c_idx < N_CAND
+        cp = tl.load(cand_ptr + t * scand_t + c_idx, mask=cm, other=-1).to(tl.int64)
+        valid = cm & (cp >= 0)
+        if tl.max(valid.to(tl.int32), axis=0) != 0:
+            safe_cp = tl.where(valid, cp, 0)
+            pidx = tl.minimum(safe_cp // PAGE_TOKENS, max_pages - 1)
+            page = tl.load(bt_ptr + t * sbt_t + pidx, mask=valid, other=0).to(tl.int64)
+            page = tl.maximum(page, 0)
+            flat = page * PAGE_TOKENS + (safe_cp % PAGE_TOKENS)
+
+            kc0_q = tl.load(ckv_q_ptr + flat[:, None] * D_C + dc0[None, :], mask=valid[:, None], other=0)
+            kc0_s = tl.load(ckv_s_ptr + flat[:, None] * G_C + dg0[None, :], mask=valid[:, None], other=0.0).to(tl.float16)
+            kc0 = (kc0_q.to(tl.float16).reshape(BK, HALF_G, 32) * kc0_s[:, :, None]).reshape(BK, HALF_C)
+
+            kc1_q = tl.load(ckv_q_ptr + flat[:, None] * D_C + dc1[None, :], mask=valid[:, None], other=0)
+            kc1_s = tl.load(ckv_s_ptr + flat[:, None] * G_C + dg1[None, :], mask=valid[:, None], other=0.0).to(tl.float16)
+            kc1 = (kc1_q.to(tl.float16).reshape(BK, HALF_G, 32) * kc1_s[:, :, None]).reshape(BK, HALF_C)
+
+            kp_q = tl.load(kpe_q_ptr + flat[:, None] * D_R + dr[None, :], mask=valid[:, None], other=0)
+            kp_s = tl.load(kpe_s_ptr + flat[:, None] * G_R + dgr[None, :], mask=valid[:, None], other=0.0).to(tl.float16)
+            kp_v = (kp_q.to(tl.float16).reshape(BK, G_R, 32) * kp_s[:, :, None]).reshape(BK, D_R)
+
+            sc = tl.dot(ql0, tl.trans(kc0), out_dtype=tl.float32)
+            sc = tl.dot(ql1, tl.trans(kc1), acc=sc, out_dtype=tl.float32)
+            sc = tl.dot(q_pe, tl.trans(kp_v), acc=sc, out_dtype=tl.float32) * sm_scale
+            sc = tl.where(valid[None, :], sc, float("-inf"))
+
+            m_blk = tl.max(sc, axis=1)
+            m_new = tl.maximum(m_i, m_blk)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid[None, :], tl.exp(sc - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            pf16 = p.to(tl.float16)
+            acc0 = acc0 * alpha[:, None] + tl.dot(pf16, kc0, out_dtype=tl.float32)
+            acc1 = acc1 * alpha[:, None] + tl.dot(pf16, kc1, out_dtype=tl.float32)
+            m_i = m_new
+
+    inv_l = 1.0 / l_i[:, None]
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc0[None, :], (acc0 * inv_l).to(tl.float16), mask=hm[:, None])
+    tl.store(out_ptr + t * sout_t + h_offs[:, None] * sout_h + dc1[None, :], (acc1 * inv_l).to(tl.float16), mask=hm[:, None])
+
+
 def paged_dsa_mla_flash_attn(
     q_lat: torch.Tensor,
     q_pe: torch.Tensor,
@@ -1453,29 +1680,53 @@ def paged_dsa_mla_flash_attn(
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
     if T >= 128:
-        BH = 16
+        BH = 32 if H >= 32 else 16
         BK = 32
         with torch.cuda.device(q_lat.device):
-            _paged_dsa_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
-                q_lat, q_pe,
-                ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
-                sinks,
-                tok_bt, cand_pos, live_i8, out,
-                q_lat.stride(0), q_lat.stride(1),
-                q_pe.stride(0), q_pe.stride(1),
-                out.stride(0), out.stride(1),
-                tok_bt.stride(0), cand_pos.stride(0),
-                sm_scale, tok_bt.shape[1],
-                H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
-                D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
-                N_CAND=N_CAND, BH=BH, BK=BK,
-                num_warps=8, num_stages=3,
-            )
+            if BH == 32:
+                _paged_dsa_mla_prefill_bh32_split256_kernel[(T, triton.cdiv(H, BH))](
+                    q_lat, q_pe,
+                    ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+                    sinks,
+                    tok_bt, cand_pos, live_i8, out,
+                    q_lat.stride(0), q_lat.stride(1),
+                    q_pe.stride(0), q_pe.stride(1),
+                    out.stride(0), out.stride(1),
+                    tok_bt.stride(0), cand_pos.stride(0),
+                    sm_scale, tok_bt.shape[1],
+                    H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
+                    D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
+                    N_CAND=N_CAND, BH=BH, BK=BK,
+                    num_warps=8, num_stages=1,
+                )
+            else:
+                _paged_dsa_mla_prefill_direct_kernel[(T, triton.cdiv(H, BH))](
+                    q_lat, q_pe,
+                    ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
+                    sinks,
+                    tok_bt, cand_pos, live_i8, out,
+                    q_lat.stride(0), q_lat.stride(1),
+                    q_pe.stride(0), q_pe.stride(1),
+                    out.stride(0), out.stride(1),
+                    tok_bt.stride(0), cand_pos.stride(0),
+                    sm_scale, tok_bt.shape[1],
+                    H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
+                    D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
+                    N_CAND=N_CAND, BH=BH, BK=BK,
+                    num_warps=8, num_stages=3,
+                )
         return out
 
     BH = 16
-    BK = 32
-    SPLIT_K = 16
+    BK = 64
+    if T <= 4:
+        SPLIT_K, NS = 32, 1
+    elif T <= 12:
+        SPLIT_K, NS = 8, 1
+    elif T <= 24:
+        SPLIT_K, NS = 16, 2
+    else:
+        SPLIT_K, NS = 8, 1
     acc = torch.empty((T, H, SPLIT_K, D_C), dtype=torch.float32, device=q_lat.device)
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
     with torch.cuda.device(q_lat.device):
@@ -1491,7 +1742,7 @@ def paged_dsa_mla_flash_attn(
             H=H, PAGE_TOKENS=ckv_q_pages.shape[1],
             D_C=D_C, D_R=D_R, G_C=D_C // 32, G_R=D_R // 32,
             N_CAND=N_CAND, BH=BH, BK=BK, SPLIT_K=SPLIT_K,
-            num_warps=4, num_stages=3,
+            num_warps=8, num_stages=NS,
         )
         _mla_combine_sinks_kernel[(T, H)](
             acc, lse, sinks, live_i8, out,

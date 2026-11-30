@@ -286,7 +286,7 @@ class PreparedLayer:
             streams, self.hc_mlp_fn, self.hc_mlp_base, self.hc_mlp_scale,
             self.post_attention_layernorm, self.rms_eps, self.hc_eps, self.hc_mag,
         )
-        raw_m = self.mlp(x_m, apply_post_norm=False)
+        raw_m = self.mlp(x_m, live=(step_meta.live if step_meta is not None else None), apply_post_norm=False)
         streams = ihc_norm_apply_add_fp32(raw_m, self.mlp.post_norm, streams, post_m, self.rms_eps)
         return streams
 

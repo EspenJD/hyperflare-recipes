@@ -130,7 +130,7 @@ class PreparedDenseMLP:
         else:
             self.reduce = None
 
-    def __call__(self, x: torch.Tensor, *, apply_post_norm: bool = True) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, live: torch.Tensor | None = None, apply_post_norm: bool = True) -> torch.Tensor:
         act = silu_mul_packed_fp16(F.linear(x, self.mlp_gu))
         partial = F.linear(act, self.down)
         if self.sharded:
@@ -227,7 +227,7 @@ class PreparedEXL3MoE:
 
         # Optimal SM120 grouped tiers: 2-tier (m32 + m64) for >=1024 cuts launches & boosts 4096 prefill +20%
         if t_len >= 1024:
-            tiers = ((1, 32, 32), (33, t_len, 64))
+            tiers = ((1, t_len, 64),)
         elif t_len >= 64:
             tiers = ((1, 20, 16), (21, 48, 32), (49, t_len, 64))
         else:
@@ -273,7 +273,7 @@ class PreparedEXL3MoE:
         )
         return out_f32.to(torch.float16)
 
-    def __call__(self, x: torch.Tensor, *, apply_post_norm: bool = True) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, live: torch.Tensor | None = None, apply_post_norm: bool = True) -> torch.Tensor:
         ext = _ext()
         t_len = x.shape[0]
         sel, rw = self._route(x)
@@ -286,9 +286,10 @@ class PreparedEXL3MoE:
         cs = self.coop
         kf = float(ex.K)
         if t_len <= cs.max_bsz:
+            rw_coop = (rw * live[:, None].to(rw.dtype)) if live is not None else rw
             # Always pass full fixed-height cs.out so exl3_moe_coop keeps constant ctr_b/runs/rdy/seen offsets!
             ext.exl3_moe_coop(
-                lat_in, sel, rw,
+                lat_in, sel, rw_coop,
                 -1, -1, ex.in_features,
                 ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
                 ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
@@ -303,7 +304,8 @@ class PreparedEXL3MoE:
             )
             routed_lat = cs.out[:t_len].to(torch.float16)
         elif cs.has_grouped_prefill and t_len <= cs.prefill_max_tokens:
-            routed_lat = self._run_grouped_prefill(lat_in, sel, rw)
+            sel_pf = torch.where(live[:, None], sel, self.config.num_experts) if live is not None else sel
+            routed_lat = self._run_grouped_prefill(lat_in, sel_pf, rw)
         else:
             chunks = []
             for start in range(0, t_len, cs.max_bsz):
