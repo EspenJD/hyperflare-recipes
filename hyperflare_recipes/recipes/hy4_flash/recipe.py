@@ -96,7 +96,7 @@ RECIPE = Recipe(
         Checkpoint(
             alias="hy4-flash-exl3-q1",
             repository="EspenJD/Hy4-flash-EXL3-5.66bpw",
-            revision="de603500a4ba7482f6768c5c27d5c1bfcd882d1e",
+            revision="adb765eefb737fccc5a6ba0256424ca13e163aca",
             architecture="HYV4FlashForConditionalGeneration",
             stored_bytes=186_180_000_000,
             device_bytes=86_000_000_000,
