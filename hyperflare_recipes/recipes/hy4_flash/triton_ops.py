@@ -1852,7 +1852,7 @@ def paged_dsa_mla_flash_attn(
     out = out_ht.transpose(0, 1)
     if T >= 128:
         ext = _mla_ext()
-        if ext is not None and H == 32 and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_paged_dsa_mla_prefill"):
+        if ext is not None and H in (16, 32) and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_paged_dsa_mla_prefill"):
             bt_i32 = tok_bt if tok_bt.dtype == torch.int32 else tok_bt.to(torch.int32)
             cp_i32 = cand_pos if cand_pos.dtype == torch.int32 else cand_pos.to(torch.int32)
             ext.hy4_paged_dsa_mla_prefill(
