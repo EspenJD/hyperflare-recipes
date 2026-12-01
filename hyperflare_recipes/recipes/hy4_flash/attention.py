@@ -270,8 +270,25 @@ class PreparedAttention:
         members = indexed_idx_tail_members_and_update(
             idx_tail, tk, safe_row, safe_pos, live_i8, idx_write_live_i8, r,
         )
-        pooled = self._group_keys(members, g_start_pos)
-        indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_kpool)
+        if (
+            self.index_ratio == 4
+            and self.index_head_dim == 128
+            and self.rope == 64
+            and hasattr(ext, "hy4_group_keys_write_kpool")
+        ):
+            g_start_i64 = (
+                g_start_pos
+                if (g_start_pos.dtype == torch.int64 and g_start_pos.is_contiguous())
+                else g_start_pos.to(torch.int64).contiguous()
+            )
+            ext.hy4_group_keys_write_kpool(
+                members, self.ix_kv, self.ix_kg, self.ix_ape, self.ix_k_norm,
+                g_start_i64, self.inv_freq, safe_page, g_in_page, valid_kpool,
+                kpool_pages, self.eps,
+            )
+        else:
+            pooled = self._group_keys(members, g_start_pos)
+            indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_kpool)
 
         qi = F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
         qi = rope_tail_fp16(qi, rope_pos, self.inv_freq, self.rope)

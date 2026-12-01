@@ -105,10 +105,13 @@ class PreparedDFlyBlock:
         starts: torch.Tensor,
         active: torch.Tensor,
         width: int,
-    ) -> torch.Tensor:
+        *,
+        u_in: torch.Tensor | None = None,
+        next_norm_w: torch.Tensor | None = None,
+    ):
         # h: (B * W, 3072) FP32
         t_len = h.shape[0]
-        u = rms_norm_fp16(h, self.input_layernorm, self.eps)
+        u = u_in if u_in is not None else rms_norm_fp16(h, self.input_layernorm, self.eps)
 
         qkvg = F.linear(u, self.qkvg_proj)
         o1 = self.q_rank
@@ -160,13 +163,37 @@ class PreparedDFlyBlock:
             o_gated = gate_mul_ht_fp16(o_unfolded_ht, gate)
         partial_a = F.linear(o_gated, self.o_proj)
         reduced_a = self.attn_reduce(partial_a.to(torch.bfloat16)) if self.sharded else partial_a
-        h = h + rms_norm_fp32(reduced_a, self.post_proj_norm, self.eps)
+        if (
+            reduced_a.dtype == torch.bfloat16
+            and h.shape[1] == 3072
+            and hasattr(ext, "hy4_dfly_res_postnorm_prenorm")
+        ):
+            h_next = torch.empty_like(h)
+            u_m = torch.empty((t_len, h.shape[1]), dtype=torch.float16, device=h.device)
+            ext.hy4_dfly_res_postnorm_prenorm(
+                h, reduced_a, self.post_proj_norm, self.post_attention_layernorm, h_next, u_m, self.eps
+            )
+            h = h_next
+        else:
+            h = h + rms_norm_fp32(reduced_a, self.post_proj_norm, self.eps)
+            u_m = rms_norm_fp16(h, self.post_attention_layernorm, self.eps)
 
         # Dense SwiGLU MLP (packed [gate, up] + fused Triton SwiGLU)
-        u_m = rms_norm_fp16(h, self.post_attention_layernorm, self.eps)
         act = silu_mul_packed_fp16(F.linear(u_m, self.mlp_gu))
         partial_m = F.linear(act, self.mlp_down)
         reduced_m = self.mlp_reduce(partial_m.to(torch.bfloat16)) if self.sharded else partial_m
+        if next_norm_w is not None:
+            if (
+                reduced_m.dtype == torch.bfloat16
+                and h.shape[1] == 3072
+                and hasattr(ext, "hy4_dfly_res_add_prenorm")
+            ):
+                h_out = torch.empty_like(h)
+                u_next = torch.empty((t_len, h.shape[1]), dtype=torch.float16, device=h.device)
+                ext.hy4_dfly_res_add_prenorm(h, reduced_m, next_norm_w, h_out, u_next, self.eps)
+                return h_out, u_next
+            h_out = h + reduced_m.float()
+            return h_out, rms_norm_fp16(h_out, next_norm_w, self.eps)
         return h + reduced_m.float()
 
 
@@ -267,10 +294,16 @@ class PreparedDFly2:
         r_base = starts if rope_starts is None else rope_starts
         rpos = (r_base.clamp_min(0).to(torch.int64).view(B, 1) + torch.arange(W, device=dev, dtype=torch.int64).view(1, W)).reshape(-1)
         h = x.reshape(B * W, self.config.hidden)
+        n_blk = len(self.blocks)
+        u = rms_norm_fp16(h, self.blocks[0].input_layernorm, self.eps)
         for idx, blk in enumerate(self.blocks):
-            h = blk(h, rpos, page_tables, snaps[:, idx].contiguous(), starts, active, W)
+            nxt_w = self.blocks[idx + 1].input_layernorm if (idx + 1 < n_blk) else self.dfly.final_norm
+            h, u = blk(
+                h, rpos, page_tables, snaps[:, idx].contiguous(), starts, active, W,
+                u_in=u, next_norm_w=nxt_w,
+            )
 
-        return rms_norm_fp16(h, self.dfly.final_norm, self.eps).view(B, W, self.config.hidden)
+        return u.view(B, W, self.config.hidden)
 
     def prepare_correction(self, z: torch.Tensor) -> torch.Tensor:
         """Batched pre-projection of z[:, 1:] for all w-1 autoregressive correction steps -> (B, W-1, 2*H) FP16."""

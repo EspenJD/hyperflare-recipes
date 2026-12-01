@@ -458,20 +458,39 @@ class PreparedEXL3MoE:
             rw = torch.empty((t_len, self.topk), dtype=torch.float16, device=x.device)
             ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
             rw_coop = (rw * live[:, None].to(rw.dtype)) if live is not None else rw
-            ext.exl3_moe_coop(
-                lat_in, sel, rw_coop,
-                -1, -1, ex.in_features,
-                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
-                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
-                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
-                None, None, None,
-                kf, kf, kf,
-                False, True,
-                0, self.act_limit, True,
-                cs.had_g, cs.had_u, cs.gu_g, cs.gu_u, cs.act_out, cs.d_out, cs.ctr,
-                cs.out,
-                None, None,
-            )
+            if cs.has_otf_direct and hasattr(ext, "exl3_moe_otf_decode"):
+                # Wave 8 grouped-expert BM=16 SM120 OTF decode (skips padded/dead slots, zero extra VRAM)
+                sel_dec = torch.where(live[:, None], sel, self.config.num_experts) if live is not None else sel
+                a_dec = t_len * self.topk
+                ext.exl3_moe_otf_decode(
+                    lat_in, sel_dec, rw_coop,
+                    cs.pf_otf_inter_g[:a_dec],
+                    cs.pf_out_scratch[:a_dec],
+                    cs.out[:t_len],
+                    cs.pf_otf_tile_ws,
+                    0,  # MOE_ACT_SILU
+                    kf, kf, kf,
+                    ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                    ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                    ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                    False, True, False, True, False, True,
+                    self.act_limit,
+                )
+            else:
+                ext.exl3_moe_coop(
+                    lat_in, sel, rw_coop,
+                    -1, -1, ex.in_features,
+                    ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                    ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                    ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                    None, None, None,
+                    kf, kf, kf,
+                    False, True,
+                    0, self.act_limit, True,
+                    cs.had_g, cs.had_u, cs.gu_g, cs.gu_u, cs.act_out, cs.d_out, cs.ctr,
+                    cs.out,
+                    None, None,
+                )
             combined_partial_bf16 = torch.empty((t_len, self.config.hidden), dtype=torch.bfloat16, device=x.device)
             ext.hy4_moe_post_proj_decode(s_act, cs.out[:t_len], self.sh_down, self.latent_out, combined_partial_bf16, li_sh)
             combined = self.full_reduce(combined_partial_bf16)
