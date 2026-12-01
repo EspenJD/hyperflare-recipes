@@ -72,6 +72,8 @@ class EXL3CoopScratch:
         # Self-resetting counter buffer (zeroed once; every launch resets to 0 on exit)
         self.ctr = persistent_zeros((ctr_len,), dtype=torch.int32, device=device)
         self.out = persistent_zeros((max_bsz, hi), dtype=torch.float32, device=device)
+        # Wave 7 decode iHC split12_2pass scratch buffer (20 KB, shared across all CUDA graphs, disposable)
+        self.ihc_part_buf = persistent_zeros((48, 12, 9), dtype=torch.float32, device=device)
 
         # Grouped prefill scratch (CoreStorage-owned, zero host sync inside CUDA graphs!)
         ext = _ext()
@@ -133,7 +135,10 @@ class EXL3CoopScratch:
             self.has_grouped_prefill = False
 
     def disposable_tensors(self) -> list[torch.Tensor]:
-        out = [self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out]
+        out = [
+            self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out,
+            self.ihc_part_buf,
+        ]
         if self.has_otf:
             out.extend([self.pf_out_scratch, self.pf_otf_inter_g, self.pf_otf_tile_ws])
             if self.pf_otf_out_f32 is not None:
@@ -428,11 +433,51 @@ class PreparedEXL3MoE:
     def __call__(self, x: torch.Tensor, *, live: torch.Tensor | None = None, apply_post_norm: bool = True) -> torch.Tensor:
         ext = _ext()
         t_len = x.shape[0]
-        sel, rw = self._route(x)
-
         ex = self.experts
         cs = self.coop
         kf = float(ex.K)
+
+        # Wave 7 fused decode/verify MoE dense path (zero extra VRAM, 2 fused BN=32 TC kernels!)
+        if (
+            1 <= t_len <= 48
+            and t_len <= cs.max_bsz
+            and self.sharded
+            and self.full_reduce is not None
+            and self.sh_local_inter < self.sh_inter
+            and x.dtype == torch.float16
+            and hasattr(ext, "hy4_moe_pre_proj_decode")
+            and hasattr(ext, "hy4_moe_post_proj_decode")
+        ):
+            li_sh = self.sh_local_inter
+            lat_dim = self.config.routed_hidden
+            logits = torch.empty((t_len, self.config.num_experts), dtype=torch.float32, device=x.device)
+            s_act = torch.empty((t_len, li_sh), dtype=torch.float16, device=x.device)
+            lat_in = torch.empty((t_len, lat_dim), dtype=torch.float16, device=x.device)
+            ext.hy4_moe_pre_proj_decode(x, self.router_w, self.sh_gu_lat, logits, s_act, lat_in, li_sh)
+            sel = torch.empty((t_len, self.topk), dtype=torch.int64, device=x.device)
+            rw = torch.empty((t_len, self.topk), dtype=torch.float16, device=x.device)
+            ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
+            rw_coop = (rw * live[:, None].to(rw.dtype)) if live is not None else rw
+            ext.exl3_moe_coop(
+                lat_in, sel, rw_coop,
+                -1, -1, ex.in_features,
+                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                None, None, None,
+                kf, kf, kf,
+                False, True,
+                0, self.act_limit, True,
+                cs.had_g, cs.had_u, cs.gu_g, cs.gu_u, cs.act_out, cs.d_out, cs.ctr,
+                cs.out,
+                None, None,
+            )
+            combined_partial_bf16 = torch.empty((t_len, self.config.hidden), dtype=torch.bfloat16, device=x.device)
+            ext.hy4_moe_post_proj_decode(s_act, cs.out[:t_len], self.sh_down, self.latent_out, combined_partial_bf16, li_sh)
+            combined = self.full_reduce(combined_partial_bf16)
+            return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined
+
+        sel, rw = self._route(x)
         overlap_prefill = (
             self.concurrent_reduce is not None
             and self.sharded

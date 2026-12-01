@@ -271,8 +271,8 @@ class ModelWeights:
                 w_uv_cpu = kv_b[:, nope:, :].transpose(1, 2)
                 if is_idx:
                     w_uk_cpu, w_uv_cpu = _rotate_mla_weights_h32(w_uk_cpu, w_uv_cpu)
-                layer["w_uk"] = to_dev(w_uk_cpu, torch.float16)
-                layer["w_uv"] = to_dev(w_uv_cpu, torch.float16)
+                layer["w_uk"] = to_dev(w_uk_cpu.transpose(1, 2), torch.float16)
+                layer["w_uv"] = to_dev(w_uv_cpu.transpose(1, 2), torch.float16)
 
                 if is_idx:
                     c = f"{a}.compressed_indexer"
@@ -552,8 +552,8 @@ class ModelWeights:
                         "q_a_layernorm": to_dev(read_cpu(f"{ap}.q_a_layernorm.weight"), torch.float32),
                         "q_b_proj": to_dev(d_q_b.reshape(d_local_heads * config.qk_head_dim, config.q_lora_rank), torch.float16),
                         "kv_a_layernorm": to_dev(read_cpu(f"{ap}.kv_a_layernorm.weight"), torch.float32),
-                        "w_uk": to_dev(d_w_uk, torch.float16),
-                        "w_uv": to_dev(d_w_uv, torch.float16),
+                        "w_uk": to_dev(d_w_uk.transpose(1, 2), torch.float16),
+                        "w_uv": to_dev(d_w_uv.transpose(1, 2), torch.float16),
                         "o_proj": to_dev(d_o_w.reshape(config.hidden, d_local_heads * config.v_head_dim), torch.float16),
                         "post_proj_norm": to_dev(read_cpu(f"{ap}.post_proj_norm.weight"), torch.float32),
                         "sinks": to_dev(d_sinks, torch.float32),

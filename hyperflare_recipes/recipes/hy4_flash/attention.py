@@ -156,8 +156,21 @@ class PreparedAttention:
             self.ix_tk_norm if self.is_indexed else None,
         )
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
-        q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, pos, self.inv_freq, self.nope)
-        q_lat = torch.bmm(q_nope_ht, self.w_uk).transpose(0, 1)
+        ext = _ext()
+        if (
+            1 <= t_len <= 32
+            and self.nope == 192
+            and self.rope == 64
+            and self.kv_rank == 512
+            and hasattr(ext, "hy4_mla_q_rope_uk_decode")
+        ):
+            pos_i64 = pos if (pos.dtype == torch.int64 and pos.is_contiguous()) else pos.to(torch.int64).contiguous()
+            q_lat = torch.empty((t_len, self.local_heads, self.kv_rank), dtype=torch.float16, device=q.device)
+            q_pe = torch.empty((t_len, self.local_heads, self.rope), dtype=torch.float16, device=q.device)
+            ext.hy4_mla_q_rope_uk_decode(q, self.w_uk, pos_i64, self.inv_freq, q_lat, q_pe)
+        else:
+            q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, pos, self.inv_freq, self.nope)
+            q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
 
         gate = qkvg[:, o3:o4]
         hw_raw = qkvg[:, o5 : o5 + self.index_n_heads] if self.is_indexed else None
@@ -301,7 +314,20 @@ class PreparedAttention:
             o_lat = self._attend_sliding(q_lat, q_pe, ckv, k_pe, metadata, step_meta)
 
         # o_lat is already backed by (H, T, 512) contiguous -> o_lat.transpose(0, 1) is zero-copy!
-        o_ht = torch.bmm(o_lat.transpose(0, 1), self.w_uv)  # (H, T, VD) contiguous
+        o_lat_ht = o_lat.transpose(0, 1)
+        t_len = x.shape[0]
+        ext = _ext()
+        if (
+            1 <= t_len <= 32
+            and self.vd == 256
+            and self.kv_rank == 512
+            and o_lat_ht.is_contiguous()
+            and hasattr(ext, "hy4_mla_uv_gate_decode")
+        ):
+            o_gated = torch.empty((t_len, self.local_heads * self.vd), dtype=torch.float16, device=x.device)
+            ext.hy4_mla_uv_gate_decode(o_lat_ht, self.w_uv, gate, o_gated)
+            return o_gated
+        o_ht = torch.bmm(o_lat_ht, self.w_uv.transpose(1, 2))  # (H, T, VD) contiguous
         return gate_mul_ht_fp16(o_ht, gate)
 
     def __call__(self, x: torch.Tensor, metadata, step_meta=None, *, apply_post_norm: bool = True) -> torch.Tensor:

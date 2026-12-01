@@ -2482,6 +2482,7 @@ def ihc_fused_step(
     magnitude: float,
     *,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    part_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-pass FP32 post-sublayer RMSNorm + iHC add + next iHC pre-mix + RMSNorm -> (streams_out, post_next, x_next_fp16)."""
     R, H, D = streams_in.shape
@@ -2501,12 +2502,20 @@ def ihc_fused_step(
             x_next = torch.empty((R, D), dtype=torch.float16, device=streams_in.device)
         else:
             streams_out, post_next, x_next = out
-        ext.hy4_ihc_fused_step(
-            sub_x, w_post, streams_in, post_prev,
-            next_fn, next_base, next_scale, w_next_pre,
-            streams_out, post_next, x_next,
-            float(rms_eps), float(hc_eps), float(magnitude),
-        )
+        if 1 <= R <= 48 and part_buf is not None and hasattr(ext, "hy4_ihc_fused_step_decode"):
+            ext.hy4_ihc_fused_step_decode(
+                sub_x, w_post, streams_in, post_prev,
+                next_fn, next_base, next_scale, w_next_pre,
+                streams_out, post_next, x_next, part_buf,
+                float(rms_eps), float(hc_eps), float(magnitude),
+            )
+        else:
+            ext.hy4_ihc_fused_step(
+                sub_x, w_post, streams_in, post_prev,
+                next_fn, next_base, next_scale, w_next_pre,
+                streams_out, post_next, x_next,
+                float(rms_eps), float(hc_eps), float(magnitude),
+            )
         return streams_out, post_next, x_next
 
     s_next = ihc_norm_apply_add_fp32(sub_x, w_post, streams_in, post_prev, rms_eps)

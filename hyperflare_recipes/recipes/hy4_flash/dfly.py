@@ -15,6 +15,7 @@ from ignition.preparation.persistent import persistent_copy
 from .attention import _rope_inv_freq
 from .config import ModelConfig
 from .decoder import FP32VocabularyHead
+from .moe import _ext
 from .triton_ops import (
     dfly_corr_act_fp16,
     dfly_paged_mla_flash_attn,
@@ -120,8 +121,21 @@ class PreparedDFlyBlock:
             self.eps, o1, o2, o3,
         )
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
-        q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, rpos, self.inv_freq, self.nope)
-        q_lat = torch.bmm(q_nope_ht, self.w_uk).transpose(0, 1)
+        ext = _ext()
+        if (
+            1 <= t_len <= 32
+            and self.nope == 192
+            and self.rope == 64
+            and self.kv_rank == 512
+            and hasattr(ext, "hy4_mla_q_rope_uk_decode")
+        ):
+            rpos_i64 = rpos if (rpos.dtype == torch.int64 and rpos.is_contiguous()) else rpos.to(torch.int64).contiguous()
+            q_lat = torch.empty((t_len, self.local_heads, self.kv_rank), dtype=torch.float16, device=q.device)
+            q_pe = torch.empty((t_len, self.local_heads, self.rope), dtype=torch.float16, device=q.device)
+            ext.hy4_mla_q_rope_uk_decode(q, self.w_uk, rpos_i64, self.inv_freq, q_lat, q_pe)
+        else:
+            q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, rpos, self.inv_freq, self.nope)
+            q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
         gate = qkvg[:, o3:o4]
 
         b_ckv_rot = torch.matmul(b_ckv.view(-1, self.kv_rank // 32, 32), self.h32_fp16).view(-1, self.kv_rank)
@@ -131,8 +145,19 @@ class PreparedDFlyBlock:
             ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages,
             self.sinks, page_tables, snap, starts, active, self.sm_scale, width,
         )
-        o_unfolded_ht = torch.bmm(o_lat.transpose(0, 1), self.w_uv)
-        o_gated = gate_mul_ht_fp16(o_unfolded_ht, gate)
+        o_lat_ht = o_lat.transpose(0, 1)
+        if (
+            1 <= t_len <= 32
+            and self.vd == 256
+            and self.kv_rank == 512
+            and hasattr(ext, "hy4_mla_uv_gate_decode")
+        ):
+            o_lat_ht_c = o_lat_ht if o_lat_ht.is_contiguous() else o_lat_ht.contiguous()
+            o_gated = torch.empty((t_len, self.local_heads * self.vd), dtype=torch.float16, device=h.device)
+            ext.hy4_mla_uv_gate_decode(o_lat_ht_c, self.w_uv, gate, o_gated)
+        else:
+            o_unfolded_ht = torch.bmm(o_lat_ht, self.w_uv.transpose(1, 2))
+            o_gated = gate_mul_ht_fp16(o_unfolded_ht, gate)
         partial_a = F.linear(o_gated, self.o_proj)
         reduced_a = self.attn_reduce(partial_a.to(torch.bfloat16)) if self.sharded else partial_a
         h = h + rms_norm_fp32(reduced_a, self.post_proj_norm, self.eps)

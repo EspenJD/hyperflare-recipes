@@ -329,6 +329,7 @@ class PreparedDecoder:
         self.pool = pool
         self.mode = mode
         self.verify_width = verify_width
+        self.coop_scratch = coop_scratch
         self.snap_layers = tuple(snap_layers)
         self.vision_state = vision_state if mode == "prefill" else None
         self.auxiliary = None
@@ -469,10 +470,13 @@ class PreparedDecoder:
         streams = emb.float().unsqueeze(1).expand(-1, c.hc_mult, -1).contiguous()
 
         step_meta = StepMeta.build(metadata, c, self.mode, self.pool)
-        if self.mode == "prefill" and streams.shape[0] >= 64:
-            # Wave 6 fused single-pass iHC across all 79 non-Engram boundaries
-            # + 2-half Attention o_proj PCIe DMA overlap when TP2 >= 512 tokens.
+        if (self.mode == "prefill" and streams.shape[0] >= 64) or (
+            self.mode in ("decode", "verify") and 1 <= streams.shape[0] <= 48
+        ):
+            # Wave 6/7 fused single-pass iHC across all 79 non-Engram boundaries
+            # (split12_2pass on decode/verify <= 48; 2-half Attention o_proj PCIe DMA overlap on prefill >= 512).
             t_len = streams.shape[0]
+            ihc_part_buf = self.coop_scratch.ihc_part_buf if t_len <= 48 else None
             ht = t_len // 2
             n_layers = len(self.layers)
             pending_attn = None
@@ -519,6 +523,7 @@ class PreparedDecoder:
                         raw_a, layer.self_attn.post_proj_norm, streams, post_a,
                         layer.hc_mlp_fn, layer.hc_mlp_base, layer.hc_mlp_scale,
                         layer.post_attention_layernorm, layer.rms_eps, layer.hc_eps, layer.hc_mag,
+                        part_buf=ihc_part_buf,
                     )
 
                 raw_m = layer.mlp(x_m, live=step_meta.live, apply_post_norm=False)
@@ -528,6 +533,7 @@ class PreparedDecoder:
                         raw_m, layer.mlp.post_norm, streams, post_m,
                         next_layer.hc_attn_fn, next_layer.hc_attn_base, next_layer.hc_attn_scale,
                         next_layer.input_layernorm, next_layer.rms_eps, next_layer.hc_eps, next_layer.hc_mag,
+                        part_buf=ihc_part_buf,
                     )
                     pending_attn = (post_next, x_next)
                 else:
