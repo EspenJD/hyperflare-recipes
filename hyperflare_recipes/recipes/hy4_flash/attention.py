@@ -138,7 +138,19 @@ class PreparedAttention:
 
     def _project_qkvg(self, x: torch.Tensor, pos: torch.Tensor):
         t_len = x.shape[0]
-        qkvg = F.linear(x, self.qkvg_proj)
+        ext = _ext()
+        max_qkvg_t = 32 if self.is_indexed else 48
+        if (
+            1 <= t_len <= max_qkvg_t
+            and x.dtype == torch.float16
+            and (x.shape[1] % 128 == 0)
+            and (self.qkvg_proj.shape[0] % 16 == 0)
+            and hasattr(ext, "hy4_linear_decode_fp16")
+        ):
+            qkvg = torch.empty((t_len, self.qkvg_proj.shape[0]), dtype=torch.float16, device=x.device)
+            ext.hy4_linear_decode_fp16(x, self.qkvg_proj, qkvg, 32)
+        else:
+            qkvg = F.linear(x, self.qkvg_proj)
         o1 = self.q_rank
         o2 = o1 + self.kv_rank
         o3 = o2 + self.rope
@@ -155,26 +167,29 @@ class PreparedAttention:
             o1, o2, o3, o4, o5,
             self.ix_tk_norm if self.is_indexed else None,
         )
-        q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
-        ext = _ext()
+        qi_pre = None
         if (
-            1 <= t_len <= 32
-            and self.nope == 192
-            and self.rope == 64
-            and self.kv_rank == 512
-            and hasattr(ext, "hy4_mla_q_rope_uk_decode")
+            self.is_indexed
+            and 1 <= t_len <= 48
+            and (q_resid.shape[1] % 128 == 0)
+            and (self.q_b_proj.shape[0] % 32 == 0)
+            and (self.ix_q.shape[0] % 32 == 0)
+            and hasattr(ext, "hy4_linear_dual_decode_fp16")
         ):
-            pos_i64 = pos if (pos.dtype == torch.int64 and pos.is_contiguous()) else pos.to(torch.int64).contiguous()
-            q_lat = torch.empty((t_len, self.local_heads, self.kv_rank), dtype=torch.float16, device=q.device)
-            q_pe = torch.empty((t_len, self.local_heads, self.rope), dtype=torch.float16, device=q.device)
-            ext.hy4_mla_q_rope_uk_decode(q, self.w_uk, pos_i64, self.inv_freq, q_lat, q_pe)
+            q_flat = torch.empty((t_len, self.q_b_proj.shape[0]), dtype=torch.float16, device=x.device)
+            qi_flat = torch.empty((t_len, self.ix_q.shape[0]), dtype=torch.float16, device=x.device)
+            ext.hy4_linear_dual_decode_fp16(q_resid, self.q_b_proj, self.ix_q, q_flat, qi_flat)
+            q = q_flat.view(t_len, self.local_heads, self.qk_dim)
+            qi_pre = qi_flat.view(t_len, self.index_n_heads, self.index_head_dim)
         else:
-            q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, pos, self.inv_freq, self.nope)
-            q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
+            q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
+
+        q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, pos, self.inv_freq, self.nope)
+        q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
 
         gate = qkvg[:, o3:o4]
         hw_raw = qkvg[:, o5 : o5 + self.index_n_heads] if self.is_indexed else None
-        return q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw
+        return q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw, qi_pre
 
     def _group_keys(self, members: torch.Tensor, start_pos: torch.Tensor) -> torch.Tensor:
         grouped = members.float()
@@ -223,7 +238,7 @@ class PreparedAttention:
         ring_write_ckv_kpe(win_ckv, win_kpe, ckv, k_pe, safe_row, safe_pos, write_live)
         return o_lat
 
-    def _attend_indexed(self, q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, sm=None) -> torch.Tensor:
+    def _attend_indexed(self, q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, sm=None, qi_pre=None) -> torch.Tensor:
         ext = _ext()
         ckv_q_pages, ckv_s_pages, kpe_q_pages, kpe_s_pages, kpool_pages = self.pool.indexed_planes(self.layer_idx)
         idx_tail = self.pool.idx_tail(self.layer_idx)
@@ -290,7 +305,7 @@ class PreparedAttention:
             pooled = self._group_keys(members, g_start_pos)
             indexed_write_kpool(kpool_pages, pooled, safe_page, g_in_page, valid_kpool)
 
-        qi = F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
+        qi = qi_pre if qi_pre is not None else F.linear(q_resid, self.ix_q).view(t_len, self.index_n_heads, self.index_head_dim)
         qi = rope_tail_fp16(qi, rope_pos, self.inv_freq, self.rope)
         hw = hw_raw.float()
 
@@ -324,9 +339,9 @@ class PreparedAttention:
 
     def forward_to_ogated(self, x: torch.Tensor, metadata, step_meta=None) -> torch.Tensor:
         rope_pos = step_meta.rope_pos if step_meta is not None else metadata.positions.clamp(min=0).to(torch.int64)
-        q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw = self._project_qkvg(x, rope_pos)
+        q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw, qi_pre = self._project_qkvg(x, rope_pos)
         if self.is_indexed:
-            o_lat = self._attend_indexed(q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, step_meta)
+            o_lat = self._attend_indexed(q_lat, q_pe, q_resid, ckv, k_pe, tk, hw_raw, metadata, step_meta, qi_pre=qi_pre)
         else:
             o_lat = self._attend_sliding(q_lat, q_pe, ckv, k_pe, metadata, step_meta)
 
@@ -335,7 +350,7 @@ class PreparedAttention:
         t_len = x.shape[0]
         ext = _ext()
         if (
-            1 <= t_len <= 32
+            1 <= t_len <= 16
             and self.vd == 256
             and self.kv_rank == 512
             and o_lat_ht.is_contiguous()

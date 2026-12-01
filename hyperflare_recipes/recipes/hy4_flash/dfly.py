@@ -113,7 +113,17 @@ class PreparedDFlyBlock:
         t_len = h.shape[0]
         u = u_in if u_in is not None else rms_norm_fp16(h, self.input_layernorm, self.eps)
 
-        qkvg = F.linear(u, self.qkvg_proj)
+        ext = _ext()
+        if (
+            1 <= t_len <= 48
+            and (u.shape[1] % 128 == 0)
+            and (self.qkvg_proj.shape[0] % 16 == 0)
+            and hasattr(ext, "hy4_linear_decode_fp16")
+        ):
+            qkvg = torch.empty((t_len, self.qkvg_proj.shape[0]), dtype=torch.float16, device=u.device)
+            ext.hy4_linear_decode_fp16(u, self.qkvg_proj, qkvg, 32)
+        else:
+            qkvg = F.linear(u, self.qkvg_proj)
         o1 = self.q_rank
         o2 = o1 + self.kv_rank
         o3 = o2 + self.rope
@@ -124,21 +134,8 @@ class PreparedDFlyBlock:
             self.eps, o1, o2, o3,
         )
         q = F.linear(q_resid, self.q_b_proj).view(t_len, self.local_heads, self.qk_dim)
-        ext = _ext()
-        if (
-            1 <= t_len <= 32
-            and self.nope == 192
-            and self.rope == 64
-            and self.kv_rank == 512
-            and hasattr(ext, "hy4_mla_q_rope_uk_decode")
-        ):
-            rpos_i64 = rpos if (rpos.dtype == torch.int64 and rpos.is_contiguous()) else rpos.to(torch.int64).contiguous()
-            q_lat = torch.empty((t_len, self.local_heads, self.kv_rank), dtype=torch.float16, device=q.device)
-            q_pe = torch.empty((t_len, self.local_heads, self.rope), dtype=torch.float16, device=q.device)
-            ext.hy4_mla_q_rope_uk_decode(q, self.w_uk, rpos_i64, self.inv_freq, q_lat, q_pe)
-        else:
-            q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, rpos, self.inv_freq, self.nope)
-            q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
+        q_nope_ht, q_pe = q_split_rope_transpose_fp16(q, rpos, self.inv_freq, self.nope)
+        q_lat = torch.bmm(q_nope_ht, self.w_uk.transpose(1, 2)).transpose(0, 1)
         gate = qkvg[:, o3:o4]
 
         b_ckv_rot = torch.matmul(b_ckv.view(-1, self.kv_rank // 32, 32), self.h32_fp16).view(-1, self.kv_rank)
@@ -150,7 +147,7 @@ class PreparedDFlyBlock:
         )
         o_lat_ht = o_lat.transpose(0, 1)
         if (
-            1 <= t_len <= 32
+            1 <= t_len <= 16
             and self.vd == 256
             and self.kv_rank == 512
             and hasattr(ext, "hy4_mla_uv_gate_decode")
@@ -317,9 +314,22 @@ class PreparedDFly2:
         prev_safe = prev_tokens.clamp(0, self.config.vocab_size - 1).to(torch.int64)
         prev_emb = self.weights.embedding.index_select(0, prev_safe).to(torch.float16)
         e_norm = rms_norm_fp16(prev_emb, self.dfly.corr_embed_norm, self.eps)
-        e_gu = F.linear(e_norm, self.dfly.corr_e_gu)
-        act = dfly_corr_act_fp16(h_gu, e_gu)
-        c = z_col.float() + F.linear(act, self.dfly.corr_down).float()
+        ext = _ext()
+        b_len = e_norm.shape[0]
+        if (
+            1 <= b_len <= 48
+            and hasattr(ext, "hy4_dfly_corr_act_decode_fp16")
+            and hasattr(ext, "hy4_linear_add_f32_decode")
+        ):
+            act = torch.empty((b_len, self.dfly.corr_e_gu.shape[0] // 2), dtype=torch.float16, device=e_norm.device)
+            ext.hy4_dfly_corr_act_decode_fp16(e_norm, self.dfly.corr_e_gu, h_gu, act)
+            z_c = z_col if z_col.is_contiguous() else z_col.contiguous()
+            c = torch.empty((b_len, z_c.shape[1]), dtype=torch.float32, device=e_norm.device)
+            ext.hy4_linear_add_f32_decode(act, self.dfly.corr_down, z_c, c)
+        else:
+            e_gu = F.linear(e_norm, self.dfly.corr_e_gu)
+            act = dfly_corr_act_fp16(h_gu, e_gu)
+            c = z_col.float() + F.linear(act, self.dfly.corr_down).float()
         return self.head(c)
 
     def correction_logits(self, z_col: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:

@@ -458,7 +458,7 @@ class PreparedEXL3MoE:
             rw = torch.empty((t_len, self.topk), dtype=torch.float16, device=x.device)
             ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
             rw_coop = (rw * live[:, None].to(rw.dtype)) if live is not None else rw
-            if cs.has_otf_direct and hasattr(ext, "exl3_moe_otf_decode"):
+            if t_len >= 2 and cs.has_otf_direct and hasattr(ext, "exl3_moe_otf_decode"):
                 # Wave 8 grouped-expert BM=16 SM120 OTF decode (skips padded/dead slots, zero extra VRAM)
                 sel_dec = torch.where(live[:, None], sel, self.config.num_experts) if live is not None else sel
                 a_dec = t_len * self.topk
