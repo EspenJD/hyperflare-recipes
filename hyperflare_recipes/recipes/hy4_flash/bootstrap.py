@@ -393,6 +393,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
                         vocabulary_runtime=vocabulary_collective,
                         engram_gather_runtime=engram_collective,
+                        workspace=arena,
                         coordinator=coordinator,
                         session=session,
                         name=name,

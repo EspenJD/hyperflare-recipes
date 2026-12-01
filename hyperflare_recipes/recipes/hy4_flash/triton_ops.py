@@ -1515,6 +1515,20 @@ def paged_indexer_scores(
     out = torch.empty((T, g_total), dtype=torch.float32, device=qi.device)
     with torch.cuda.device(qi.device):
         if T >= 64 and no_backfill and req_i32 is not None and own_g_i32 is not None:
+            ext = _mla_ext()
+            if (
+                ext is not None
+                and hasattr(ext, "hy4_paged_indexer_scores")
+                and H_I == 32
+                and D_I == 64
+                and qi.dtype == torch.float16
+                and hw.dtype == torch.float32
+                and kpool_pages.dtype == torch.float16
+            ):
+                ext.hy4_paged_indexer_scores(
+                    qi, hw, kpool_pages, tok_bt, req_i32, own_g_i32, li8, out, float(index_scale)
+                )
+                return out
             BT, BG = 64, 128
             _paged_indexer_scores_tiled_kernel[(triton.cdiv(T, BT), triton.cdiv(g_total, BG))](
                 qi, hw, kpool_pages, tok_bt, req_i32, own_g_i32, li8, out,
@@ -2412,6 +2426,97 @@ def silu_mul_packed_split_replicated_fp16(
             LI=sh_local_inter, LAT=lat_dim, BLOCK=BLOCK, num_warps=4, **_MATH,
         )
     return s_act, lat_in
+
+
+@triton.jit
+def _silu_mul_replicated_pair_kernel(
+    loc_ptr, peer_ptr, sact_ptr,
+    sloc, speer, LI: tl.constexpr, BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    n_li: tl.constexpr = (LI + BLOCK - 1) // BLOCK
+    if blk < n_li:
+        c = blk * BLOCK + tl.arange(0, BLOCK)
+        m = c < LI
+        g = tl.load(loc_ptr + r * sloc + c, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(loc_ptr + r * sloc + LI + c, mask=m, other=0.0)
+        sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+        tl.store(sact_ptr + r * (2 * LI) + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+    else:
+        c = (blk - n_li) * BLOCK + tl.arange(0, BLOCK)
+        m = c < LI
+        g = tl.load(peer_ptr + r * speer + c, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(peer_ptr + r * speer + LI + c, mask=m, other=0.0)
+        sg = (g * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))).to(tl.float16)
+        tl.store(sact_ptr + r * (2 * LI) + LI + c, (sg.to(tl.float32) * u.to(tl.float32)).to(tl.float16), mask=m)
+
+
+def silu_mul_replicated_pair_fp16(gu_loc: torch.Tensor, gu_peer: torch.Tensor) -> torch.Tensor:
+    """Fused SwiGLU for disjoint [g_loc, u_loc] and [g_peer, u_peer] -> [act_loc, act_peer]."""
+    R = gu_loc.shape[0]
+    li = gu_loc.shape[1] // 2
+    dev = gu_loc.device
+    s_act = torch.empty((R, 2 * li), dtype=torch.float16, device=dev)
+    BLOCK = 256 if R <= 48 else 512
+    grid_x = 2 * triton.cdiv(li, BLOCK)
+    with torch.cuda.device(dev):
+        _silu_mul_replicated_pair_kernel[(R, grid_x)](
+            gu_loc, gu_peer, s_act, gu_loc.stride(0), gu_peer.stride(0),
+            LI=li, BLOCK=BLOCK, num_warps=4, **_MATH,
+        )
+    return s_act
+
+
+def ihc_fused_step(
+    sub_x: torch.Tensor,
+    w_post: torch.Tensor,
+    streams_in: torch.Tensor,
+    post_prev: torch.Tensor,
+    next_fn: torch.Tensor,
+    next_base: torch.Tensor,
+    next_scale: torch.Tensor,
+    w_next_pre: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    magnitude: float,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass FP32 post-sublayer RMSNorm + iHC add + next iHC pre-mix + RMSNorm -> (streams_out, post_next, x_next_fp16)."""
+    R, H, D = streams_in.shape
+    ext = _mla_ext()
+    if (
+        ext is not None
+        and hasattr(ext, "hy4_ihc_fused_step")
+        and H == 4
+        and D == 3072
+        and sub_x.dtype in (torch.bfloat16, torch.float16)
+        and w_post.dtype == w_next_pre.dtype
+        and w_post.dtype in (torch.bfloat16, torch.float32)
+    ):
+        if out is None:
+            streams_out = torch.empty_like(streams_in)
+            post_next = torch.empty_like(post_prev)
+            x_next = torch.empty((R, D), dtype=torch.float16, device=streams_in.device)
+        else:
+            streams_out, post_next, x_next = out
+        ext.hy4_ihc_fused_step(
+            sub_x, w_post, streams_in, post_prev,
+            next_fn, next_base, next_scale, w_next_pre,
+            streams_out, post_next, x_next,
+            float(rms_eps), float(hc_eps), float(magnitude),
+        )
+        return streams_out, post_next, x_next
+
+    s_next = ihc_norm_apply_add_fp32(sub_x, w_post, streams_in, post_prev, rms_eps)
+    p_next, x_next = ihc_pre_norm(s_next, next_fn, next_base, next_scale, w_next_pre, rms_eps, hc_eps, magnitude)
+    if out is not None:
+        out[0].copy_(s_next)
+        out[1].copy_(p_next)
+        out[2].copy_(x_next)
+        return out
+    return s_next, p_next, x_next
 
 
 @triton.jit

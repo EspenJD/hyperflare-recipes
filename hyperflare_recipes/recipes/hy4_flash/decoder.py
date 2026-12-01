@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, prepare_sampling_broadcast
+from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllGather, PreparedAllReduce, prepare_sampling_broadcast
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.resume import PreparedResumeState
@@ -23,6 +23,7 @@ from .moe import (
 from .triton_ops import (
     hyper_head_collapse_norm,
     ihc_apply_add,
+    ihc_fused_step,
     ihc_norm_apply_add_fp32,
     ihc_pre_norm,
     update_idx_tail_rope,
@@ -202,6 +203,7 @@ class PreparedLayer:
         engram_gather_runtime=None,
         shared_reduce=None,
         shared_lat_reduce=None,
+        concurrent_lat_reduce=None,
         shared_engram_gather=None,
         coordinator=None,
         session=None,
@@ -270,6 +272,7 @@ class PreparedLayer:
                 runtime=runtime,
                 shared_reduce=shared_lat_reduce,
                 shared_full_reduce=shared_reduce,
+                concurrent_reduce=concurrent_lat_reduce,
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.mlp",
@@ -315,6 +318,7 @@ class PreparedDecoder:
         runtime=None,
         vocabulary_runtime=None,
         engram_gather_runtime=None,
+        workspace=None,
         coordinator=None,
         session=None,
         name: str,
@@ -343,6 +347,8 @@ class PreparedDecoder:
         dev = weights.embedding.device
         shared_reduce = None
         shared_lat_reduce = None
+        concurrent_lat_reduce = None
+        self.concurrent_half_reduce = None
         if runtime is not None and runtime.world_size > 1:
             r_src = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
             r_dst = torch.zeros((tokens, self.config.hidden), dtype=torch.bfloat16, device=dev)
@@ -350,13 +356,48 @@ class PreparedDecoder:
                 r_src, r_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
             )
             shared_reduce.functional(session=session)
+            can_overlap = (
+                mode == "prefill"
+                and tokens >= 512
+                and tokens % 2 == 0
+                and workspace is not None
+                and getattr(workspace, "overlap", False)
+                and not shared_reduce.single
+            )
             if tokens > coop_scratch.max_bsz:
                 l_src = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
                 l_dst = torch.zeros((tokens, self.config.routed_hidden), dtype=torch.bfloat16, device=dev)
                 shared_lat_reduce = PreparedAllReduce(
                     l_src, l_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.lat_reduce"
                 )
-                shared_lat_reduce.functional(session=session)
+                if can_overlap:
+                    concurrent_lat_reduce = ConcurrentAllReduce(
+                        shared_lat_reduce,
+                        workspace=workspace,
+                        session=session,
+                        parallel_plans=(shared_lat_reduce.plan,),
+                    ).functional(session=session)
+                else:
+                    shared_lat_reduce.functional(session=session)
+            if can_overlap:
+                ht = tokens // 2
+                h0_src = torch.zeros((ht, self.config.hidden), dtype=torch.bfloat16, device=dev)
+                h0_dst = torch.zeros((ht, self.config.hidden), dtype=torch.bfloat16, device=dev)
+                h1_src = torch.zeros((ht, self.config.hidden), dtype=torch.bfloat16, device=dev)
+                h1_dst = torch.zeros((ht, self.config.hidden), dtype=torch.bfloat16, device=dev)
+                hr0 = PreparedAllReduce(
+                    h0_src, h0_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.half_reduce0"
+                )
+                hr1 = PreparedAllReduce(
+                    h1_src, h1_dst, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.half_reduce1"
+                )
+                cr0 = ConcurrentAllReduce(
+                    hr0, workspace=workspace, session=session, parallel_plans=(hr0.plan,)
+                ).functional(session=session)
+                cr1 = ConcurrentAllReduce(
+                    hr1, workspace=workspace, session=session, parallel_plans=(hr1.plan,)
+                ).functional(session=session)
+                self.concurrent_half_reduce = (cr0, cr1)
         shared_engram_gather = None
         if engram_gather_runtime is not None and engram_gather_runtime.world_size > 1 and weights.engrams:
             first_eng = next(iter(weights.engrams.values()))
@@ -383,6 +424,7 @@ class PreparedDecoder:
                 engram_gather_runtime=engram_gather_runtime,
                 shared_reduce=shared_reduce,
                 shared_lat_reduce=shared_lat_reduce,
+                concurrent_lat_reduce=concurrent_lat_reduce,
                 shared_engram_gather=shared_engram_gather,
                 coordinator=coordinator,
                 session=session,
@@ -427,8 +469,72 @@ class PreparedDecoder:
         streams = emb.float().unsqueeze(1).expand(-1, c.hc_mult, -1).contiguous()
 
         step_meta = StepMeta.build(metadata, c, self.mode, self.pool)
-        for layer in self.layers:
-            streams = layer(streams, metadata, ngram_ids, step_meta)
+        if self.mode == "prefill" and streams.shape[0] >= 64:
+            # Wave 6 fused single-pass iHC across all 79 non-Engram boundaries
+            # + 2-half Attention o_proj PCIe DMA overlap when TP2 >= 512 tokens.
+            t_len = streams.shape[0]
+            ht = t_len // 2
+            n_layers = len(self.layers)
+            pending_attn = None
+            for idx, layer in enumerate(self.layers):
+                if pending_attn is None:
+                    if layer.engram is not None:
+                        streams = layer.engram(streams, ngram_ids)
+                    post_a, x_a = ihc_pre_norm(
+                        streams, layer.hc_attn_fn, layer.hc_attn_base, layer.hc_attn_scale,
+                        layer.input_layernorm, layer.rms_eps, layer.hc_eps, layer.hc_mag,
+                    )
+                else:
+                    post_a, x_a = pending_attn
+                    pending_attn = None
+
+                if self.concurrent_half_reduce is not None:
+                    cr0, cr1 = self.concurrent_half_reduce
+                    o_gated = layer.self_attn.forward_to_ogated(x_a, metadata, step_meta)
+                    p0 = F.linear(o_gated[:ht], layer.self_attn.o_proj).to(torch.bfloat16)
+                    pend0 = cr0.start(p0)
+                    p1 = F.linear(o_gated[ht:], layer.self_attn.o_proj).to(torch.bfloat16)
+                    r0 = cr0.finish(pend0, p1)
+                    pend1 = cr1.start(p1)
+                    streams_next = torch.empty_like(streams)
+                    post_m = torch.empty_like(post_a)
+                    x_m = torch.empty((t_len, c.hidden), dtype=torch.float16, device=streams.device)
+                    ihc_fused_step(
+                        r0, layer.self_attn.post_proj_norm, streams[:ht], post_a[:ht],
+                        layer.hc_mlp_fn, layer.hc_mlp_base, layer.hc_mlp_scale,
+                        layer.post_attention_layernorm, layer.rms_eps, layer.hc_eps, layer.hc_mag,
+                        out=(streams_next[:ht], post_m[:ht], x_m[:ht]),
+                    )
+                    r1 = cr1.finish(pend1, x_m)
+                    ihc_fused_step(
+                        r1, layer.self_attn.post_proj_norm, streams[ht:], post_a[ht:],
+                        layer.hc_mlp_fn, layer.hc_mlp_base, layer.hc_mlp_scale,
+                        layer.post_attention_layernorm, layer.rms_eps, layer.hc_eps, layer.hc_mag,
+                        out=(streams_next[ht:], post_m[ht:], x_m[ht:]),
+                    )
+                    streams = streams_next
+                else:
+                    raw_a = layer.self_attn(x_a, metadata, step_meta, apply_post_norm=False)
+                    streams, post_m, x_m = ihc_fused_step(
+                        raw_a, layer.self_attn.post_proj_norm, streams, post_a,
+                        layer.hc_mlp_fn, layer.hc_mlp_base, layer.hc_mlp_scale,
+                        layer.post_attention_layernorm, layer.rms_eps, layer.hc_eps, layer.hc_mag,
+                    )
+
+                raw_m = layer.mlp(x_m, live=step_meta.live, apply_post_norm=False)
+                next_layer = self.layers[idx + 1] if (idx + 1) < n_layers else None
+                if next_layer is not None and next_layer.engram is None:
+                    streams, post_next, x_next = ihc_fused_step(
+                        raw_m, layer.mlp.post_norm, streams, post_m,
+                        next_layer.hc_attn_fn, next_layer.hc_attn_base, next_layer.hc_attn_scale,
+                        next_layer.input_layernorm, next_layer.rms_eps, next_layer.hc_eps, next_layer.hc_mag,
+                    )
+                    pending_attn = (post_next, x_next)
+                else:
+                    streams = ihc_norm_apply_add_fp32(raw_m, layer.mlp.post_norm, streams, post_m, layer.rms_eps)
+        else:
+            for layer in self.layers:
+                streams = layer(streams, metadata, ngram_ids, step_meta)
 
         if self.mode != "verify":
             commit_engram_history(

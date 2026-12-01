@@ -292,7 +292,7 @@ class PreparedAttention:
             self.sinks, tok_bt, cand_pos, live, self.sm_scale, live_i8=live_i8,
         )
 
-    def __call__(self, x: torch.Tensor, metadata, step_meta=None, *, apply_post_norm: bool = True) -> torch.Tensor:
+    def forward_to_ogated(self, x: torch.Tensor, metadata, step_meta=None) -> torch.Tensor:
         rope_pos = step_meta.rope_pos if step_meta is not None else metadata.positions.clamp(min=0).to(torch.int64)
         q_lat, q_pe, q_resid, ckv, k_pe, gate, tk, hw_raw = self._project_qkvg(x, rope_pos)
         if self.is_indexed:
@@ -302,7 +302,10 @@ class PreparedAttention:
 
         # o_lat is already backed by (H, T, 512) contiguous -> o_lat.transpose(0, 1) is zero-copy!
         o_ht = torch.bmm(o_lat.transpose(0, 1), self.w_uv)  # (H, T, VD) contiguous
-        o_gated = gate_mul_ht_fp16(o_ht, gate)
+        return gate_mul_ht_fp16(o_ht, gate)
+
+    def __call__(self, x: torch.Tensor, metadata, step_meta=None, *, apply_post_norm: bool = True) -> torch.Tensor:
+        o_gated = self.forward_to_ogated(x, metadata, step_meta)
         partial = F.linear(o_gated, self.o_proj)
         if self.sharded:
             reduced = self.reduce(partial.to(torch.bfloat16))

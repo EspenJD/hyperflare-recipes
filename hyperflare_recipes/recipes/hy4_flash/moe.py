@@ -12,7 +12,7 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.preparation.persistent import persistent_zeros
 
 from .config import ModelConfig
-from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16, silu_mul_packed_split_replicated_fp16
+from .triton_ops import rms_norm_fp16, rms_norm_fp32, silu_mul_packed_fp16, silu_mul_packed_split_fp16, silu_mul_packed_split_replicated_fp16, silu_mul_replicated_pair_fp16
 from .weights import EXL3ExpertsWeight
 
 _MOE_TILE = 48  # Decode/spec threshold for exl3_moe_coop (48 * 16 = 768 <= 1024 MAX_SLOTS)
@@ -77,6 +77,8 @@ class EXL3CoopScratch:
         ext = _ext()
         self.prefill_max_tokens = prefill_max_tokens
         self.has_otf = prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_otf")
+        self.has_otf_direct = self.has_otf and hasattr(ext, "exl3_moe_otf_direct")
+        self.pf_otf_out_f32 = None
         if self.has_otf:
             self.has_heavy = False
             self.pf_mte = 0
@@ -87,9 +89,14 @@ class EXL3CoopScratch:
             a_max = prefill_max_tokens * topk
             self.pf_out_scratch = persistent_zeros((a_max, hi), dtype=torch.float32, device=device)
             self.pf_otf_inter_g = persistent_zeros((a_max, local_inter), dtype=torch.float16, device=device)
-            self.pf_otf_tile_ws = persistent_zeros(
-                (int(ext.exl3_moe_otf_ws_ints(num_experts, a_max)),), dtype=torch.int32, device=device
+            ws_ints = (
+                int(ext.exl3_moe_otf_direct_ws_ints(num_experts, a_max))
+                if self.has_otf_direct
+                else int(ext.exl3_moe_otf_ws_ints(num_experts, a_max))
             )
+            self.pf_otf_tile_ws = persistent_zeros((ws_ints,), dtype=torch.int32, device=device)
+            if self.has_otf_direct:
+                self.pf_otf_out_f32 = persistent_zeros((prefill_max_tokens, hi), dtype=torch.float32, device=device)
             self.has_grouped_prefill = True
         elif prefill_max_tokens > 0 and hasattr(ext, "exl3_moe_locks_ints"):
             self.pf_otf_inter_g = self.pf_otf_tile_ws = None
@@ -129,6 +136,8 @@ class EXL3CoopScratch:
         out = [self.ctr, self.had_g, self.had_u, self.gu_g, self.gu_u, self.act_out, self.d_out, self.out]
         if self.has_otf:
             out.extend([self.pf_out_scratch, self.pf_otf_inter_g, self.pf_otf_tile_ws])
+            if self.pf_otf_out_f32 is not None:
+                out.append(self.pf_otf_out_f32)
         elif self.has_grouped_prefill:
             out.extend([self.pf_temp_g, self.pf_temp_u, self.pf_inter_g, self.pf_inter_u, self.pf_out_scratch, self.pf_locks])
             if self.pf_ov_temp_g is not None:
@@ -195,6 +204,7 @@ class PreparedEXL3MoE:
         runtime=None,
         shared_reduce=None,
         shared_full_reduce=None,
+        concurrent_reduce=None,
         coordinator=None,
         session=None,
         name: str,
@@ -214,6 +224,7 @@ class PreparedEXL3MoE:
         self.latent_out = layer["latent_out"]
         self.post_norm = layer["mlp_post_norm"]
         self.experts: EXL3ExpertsWeight = layer["experts"]
+        self.concurrent_reduce = concurrent_reduce
 
         self.sharded = runtime is not None and runtime.world_size > 1
         self.full_reduce = shared_full_reduce if self.sharded else None
@@ -248,7 +259,14 @@ class PreparedEXL3MoE:
         ext.routing_ds3_group(logits, self.router_bias, sel, rw, self.scale, 0, 1, 1)
         return sel, rw
 
-    def _run_grouped_prefill(self, lat_in: torch.Tensor, sel: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
+    def _run_grouped_prefill(
+        self,
+        lat_in: torch.Tensor,
+        sel: torch.Tensor,
+        rw: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.float16,
+    ) -> torch.Tensor:
         """Zero-host-sync grouped EXL3 MoE prefill (1 pass over weights instead of 16 tiled passes)."""
         ext = _ext()
         cs = self.coop
@@ -257,6 +275,28 @@ class PreparedEXL3MoE:
         ne = self.config.num_experts
         a_total = t_len * self.topk
         dev = lat_in.device
+
+        if cs.has_otf_direct:
+            kf = float(ex.K)
+            out_cast = torch.empty((t_len, ex.in_features), dtype=out_dtype, device=dev)
+            ext.exl3_moe_otf_direct(
+                lat_in,
+                sel,
+                rw,
+                cs.pf_otf_inter_g[:a_total],
+                cs.pf_out_scratch[:a_total],
+                cs.pf_otf_out_f32[:t_len],
+                out_cast,
+                cs.pf_otf_tile_ws,
+                0,  # MOE_ACT_SILU
+                kf, kf, kf,
+                ex.ptrs_g_trellis, ex.ptrs_g_suh, ex.ptrs_g_svh,
+                ex.ptrs_u_trellis, ex.ptrs_u_suh, ex.ptrs_u_svh,
+                ex.ptrs_d_trellis, ex.ptrs_d_suh, ex.ptrs_d_svh,
+                False, True, False, True, False, True,
+                self.act_limit,
+            )
+            return out_cast
 
         flat_e = sel.reshape(-1)
         order = torch.argsort(flat_e)
@@ -302,7 +342,7 @@ class PreparedEXL3MoE:
                 slot_kind[:ne],
                 weight_sorted,
             )
-            return out_f32.to(torch.float16)
+            return out_f32.to(out_dtype)
 
         pf_mte = cs.pf_mte
         hi_fast = min(t_len, pf_mte)
@@ -393,6 +433,29 @@ class PreparedEXL3MoE:
         ex = self.experts
         cs = self.coop
         kf = float(ex.K)
+        overlap_prefill = (
+            self.concurrent_reduce is not None
+            and self.sharded
+            and self.sh_local_inter < self.sh_inter
+            and cs.has_grouped_prefill
+            and cs.max_bsz < t_len <= cs.prefill_max_tokens
+        )
+        if overlap_prefill:
+            # Overlap routed_lat PCIe DMA all-reduce (auxiliary stream) with local replicated shared_experts!
+            li_sh = self.sh_local_inter
+            lat_dim = self.config.routed_hidden
+            lat_in = F.linear(x, self.sh_gu_lat[2 * li_sh : 2 * li_sh + lat_dim])
+            sel_pf = torch.where(live[:, None], sel, self.config.num_experts) if live is not None else sel
+            routed_lat_bf16 = self._run_grouped_prefill(lat_in, sel_pf, rw, out_dtype=torch.bfloat16)
+            pending = self.concurrent_reduce.start(routed_lat_bf16)
+            sh_gu_loc = F.linear(x, self.sh_gu_lat[: 2 * li_sh])
+            sh_gu_peer = F.linear(x, self.sh_gu_lat[2 * li_sh + lat_dim :])
+            s_act = silu_mul_replicated_pair_fp16(sh_gu_loc, sh_gu_peer)
+            sh_out = F.linear(s_act, self.sh_down)
+            routed_lat = self.concurrent_reduce.finish(pending, sh_out).to(torch.float16)
+            combined = torch.addmm(sh_out, routed_lat, self.latent_out.t())
+            return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined
+
         decode_sharded_shared = (
             t_len <= cs.max_bsz
             and self.sharded
@@ -434,7 +497,8 @@ class PreparedEXL3MoE:
             routed_lat = cs.out[:t_len].to(torch.float16)
         elif cs.has_grouped_prefill and t_len <= cs.prefill_max_tokens:
             sel_pf = torch.where(live[:, None], sel, self.config.num_experts) if live is not None else sel
-            routed_lat = self._run_grouped_prefill(lat_in, sel_pf, rw)
+            req_dtype = torch.bfloat16 if (self.sharded and not decode_sharded_shared) else torch.float16
+            routed_lat = self._run_grouped_prefill(lat_in, sel_pf, rw, out_dtype=req_dtype)
         else:
             chunks = []
             for start in range(0, t_len, cs.max_bsz):
@@ -464,6 +528,8 @@ class PreparedEXL3MoE:
             combined = self.full_reduce(combined_partial.to(torch.bfloat16))
         else:
             if self.sharded:
-                routed_lat = self.reduce(routed_lat.to(torch.bfloat16)).to(torch.float16)
+                routed_lat = self.reduce(
+                    routed_lat if routed_lat.dtype == torch.bfloat16 else routed_lat.to(torch.bfloat16)
+                ).to(torch.float16)
             combined = torch.addmm(sh_out, routed_lat, self.latent_out.t())
         return rms_norm_fp32(combined, self.post_norm, self.eps) if apply_post_norm else combined
