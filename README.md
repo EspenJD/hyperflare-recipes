@@ -28,7 +28,7 @@ qualification drivers for preparing runtime cores served by
 ## Repository layout
 
 - `hyperflare_recipes/recipes/` — official model recipes (`deepseek4`,
-  `deepseek41`, `gemma4`, `glm53`, `inkling2` including `inkling2_mini`,
+  `deepseek41`, `gemma4`, `glm53`, `hy4_flash`, `inkling2` including `inkling2_mini`,
   `kimi3`, `kimi31`, `mimo_v2`, `minimax_m3`, `muse_spark`, `nemotron_h`,
   `qwen38`, `qwen38_dense`, `step5`).
 - `hyperflare_recipes/components/` — reusable b12x and Triton model building
@@ -46,6 +46,49 @@ qualification drivers for preparing runtime cores served by
   [direct execution](docs/direct-execution.md),
   [compressed scale layout](docs/tp-checkpoint-layout.md), and
   [commit design review](docs/design-review.md).
+
+## Hy4-flash EXL3 5.66bpw + Vision (SM120 Wave 10)
+
+This fork adds the `hy4_flash` TP2 + Vision recipe for [`EspenJD/Hy4-flash-EXL3-5.66bpw`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw) (220B MoE + FP8 Engram + BF16 DFly2 5-draft speculation + lossless BF16 Vision + 3D M-RoPE + `1.09M` Q8-H32/INT8 KV cache across 2× 96 GiB Blackwell / SM120 GPUs, 100% in VRAM).
+
+### 1. Install `hyperflare-recipes` and `exllamav3` (SM120 kernels)
+
+Requires Linux, Python 3.12, CUDA 12.8–13.x toolkit (`nvcc`), `uv`, and 2× 96 GiB SM120 GPUs with PCIe P2P (`iommu=off`, Resizable BAR):
+
+```sh
+git clone https://github.com/EspenJD/hyperflare-recipes.git
+cd hyperflare-recipes
+uv sync
+
+# Build and install EspenJD/exllamav3 (SM120 Wave 10 CUDA kernels) into .venv
+TORCH_CUDA_ARCH_LIST="12.0" uv pip install --python .venv/bin/python \
+  --no-build-isolation --no-deps git+https://github.com/EspenJD/exllamav3.git
+```
+
+### 2. Download weights and export the TP2 + Vision runtime core
+
+```sh
+# Download the 5.66 bpw EXL3 + Vision checkpoint (~174 GiB)
+hf download EspenJD/Hy4-flash-EXL3-5.66bpw --local-dir ./Hy4-flash-EXL3-5.66bpw
+
+# Export the signed TP2 + Vision runtime core (~6 min on 2x RTX PRO 6000)
+.venv/bin/ignition export ./Hy4-flash-EXL3-5.66bpw \
+  --gpus 0,1 --max-concurrency 8 --prefill-chunk-size 4096 --repo-id models/hy4
+```
+
+*(You can also pass the catalog alias `hy4-flash-exl3-q1` directly if the snapshot is cached in `HF_HOME`.)*
+
+### 3. Build and run pure-Rust `flare` (`EspenJD/hyperflare-inference`)
+
+```sh
+git clone https://github.com/EspenJD/hyperflare-inference.git
+cd hyperflare-inference
+docker build -t hyperflare:hy4 .   # or: cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
+
+# Serve the exported core (zero Python at runtime)
+flare run ~/.cache/flare/cores/models/hy4/<version> \
+  --offline --gpus 0,1 --host 0.0.0.0 --port 8445 --scheduler-policy srpt
+```
 
 ## Usage
 

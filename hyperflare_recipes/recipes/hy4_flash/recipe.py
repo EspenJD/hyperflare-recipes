@@ -71,7 +71,7 @@ def usage(prepared):
 
 RECIPE = Recipe(
     name="hy4_flash",
-    served_model_name="Hy4-flash-EXL3-Q1",
+    served_model_name="Hy4-flash-EXL3-5.66bpw",
     prepare=prepare,
     usage=usage,
     sampling_defaults=SamplingDefaults(
@@ -95,8 +95,8 @@ RECIPE = Recipe(
     checkpoints=(
         Checkpoint(
             alias="hy4-flash-exl3-q1",
-            repository="local/Hy4-flash-EXL3-Q1",
-            revision="local",
+            repository="EspenJD/Hy4-flash-EXL3-5.66bpw",
+            revision="d32410d34763ad0b1c500022ee2b650a49a4efed",
             architecture="HYV4FlashForConditionalGeneration",
             stored_bytes=186_180_000_000,
             device_bytes=86_000_000_000,
