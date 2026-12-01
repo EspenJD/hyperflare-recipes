@@ -1118,6 +1118,22 @@ def sliding_mla_flash_attn(
                     num_warps=8, num_stages=1,
                 )
         return out
+    ext = _mla_ext()
+    if ext is not None and H == 32 and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_sliding_mla_decode"):
+        sk = 8 if T <= 24 else 4
+        acc = torch.empty((T, H, sk, D_C), dtype=torch.float32, device=q_lat.device)
+        lse = torch.empty((T, H, sk), dtype=torch.float32, device=q_lat.device)
+        rows_i32 = state_rows if state_rows.dtype == torch.int32 else state_rows.to(torch.int32)
+        starts_i32 = starts if starts.dtype == torch.int32 else starts.to(torch.int32)
+        qstart_i32 = query_start_loc if query_start_loc.dtype == torch.int32 else query_start_loc.to(torch.int32)
+        req_i32 = requests if requests.dtype == torch.int32 else requests.to(torch.int32)
+        pos_i32 = pos if pos.dtype == torch.int32 else pos.to(torch.int32)
+        ext.hy4_sliding_mla_decode(
+            q_lat, q_pe, ckv, k_pe, win_ckv, win_kpe, sinks,
+            rows_i32, starts_i32, qstart_i32, req_i32, pos_i32, live_i8,
+            acc, lse, out, float(sm_scale), int(W), bool(has_chunk_keys), int(sk),
+        )
+        return out
     if T > 32 and not has_chunk_keys:
         BH = 16
         BK = 32
@@ -1914,6 +1930,21 @@ def paged_dsa_mla_flash_attn(
                 )
         return out
 
+    ext = _mla_ext()
+    if ext is not None and H == 16 and D_C == 512 and D_R == 64 and hasattr(ext, "hy4_paged_dsa_mla_decode"):
+        sk = 32 if T <= 12 else (16 if T <= 24 else 8)
+        acc = torch.empty((T, H, sk, D_C), dtype=torch.float32, device=q_lat.device)
+        lse = torch.empty((T, H, sk), dtype=torch.float32, device=q_lat.device)
+        bt_i32 = tok_bt if tok_bt.dtype == torch.int32 else tok_bt.to(torch.int32)
+        cp_i32 = cand_pos if cand_pos.dtype == torch.int32 else cand_pos.to(torch.int32)
+        ext.hy4_paged_dsa_mla_decode(
+            q_lat, q_pe,
+            ckv_q_pages.view(-1, D_C), ckv_s_pages.view(-1, D_C // 32),
+            kpe_q_pages.view(-1, D_R), kpe_s_pages.view(-1, D_R // 32),
+            sinks, bt_i32, cp_i32, live_i8,
+            acc, lse, out, float(sm_scale), int(ckv_q_pages.shape[1]), int(sk),
+        )
+        return out
     BH = 16
     BK = 64
     if T <= 4:
@@ -2086,6 +2117,22 @@ def dfly_paged_mla_flash_attn(
     lse = torch.empty((T, H, SPLIT_K), dtype=torch.float32, device=q_lat.device)
     out_ht = torch.empty((H, T, D_C), dtype=torch.float16, device=q_lat.device)
     out = out_ht.transpose(0, 1)
+    ext = _mla_ext()
+    if ext is not None and H == 16 and D_C == 512 and D_R == 64 and width <= 32 and hasattr(ext, "hy4_dfly_paged_mla_decode"):
+        sk = 32 if T <= 24 else 16
+        acc_cu = torch.empty((T, H, sk, D_C), dtype=torch.float32, device=q_lat.device)
+        lse_cu = torch.empty((T, H, sk), dtype=torch.float32, device=q_lat.device)
+        pt_i32 = page_tables if page_tables.dtype == torch.int32 else page_tables.to(torch.int32)
+        sn_i32 = snaps if snaps.dtype == torch.int32 else snaps.to(torch.int32)
+        st_i32 = starts if starts.dtype == torch.int32 else starts.to(torch.int32)
+        ext.hy4_dfly_paged_mla_decode(
+            q_lat, q_pe, block_ckv_rot, block_kpe,
+            ckv_q_pages.view(-1, D_C), ckv_s_pages.view(-1, D_C // 32),
+            kpe_q_pages.view(-1, D_R), kpe_s_pages.view(-1, D_R // 32),
+            sinks, pt_i32, sn_i32, st_i32, act_i8, live_tok,
+            acc_cu, lse_cu, out, float(sm_scale), int(ckv_q_pages.shape[1]), int(width), int(sk),
+        )
+        return out
     with torch.cuda.device(q_lat.device):
         _dfly_paged_mla_split_kernel[(T, triton.cdiv(H, BH), SPLIT_K)](
             q_lat, q_pe, block_ckv_rot, block_kpe,
