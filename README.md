@@ -51,6 +51,9 @@ qualification drivers for preparing runtime cores served by
 
 This fork adds the `hy4_flash` TP2 + Vision recipe for [`EspenJD/Hy4-flash-EXL3-5.66bpw`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw) (220B MoE + FP8 Engram + BF16 DFly2 5-draft speculation + lossless BF16 Vision + 3D M-RoPE + `1.09M` Q8-H32/INT8 KV cache across 2× 96 GiB Blackwell / SM120 GPUs, 100% in VRAM).
 
+> [!TIP]
+> **Pre-exported runtime core (zero Python/CUDA build):** For 2× 96 GiB SM120 GPUs, you can skip steps 1–3 below and download the signed Wave 10 runtime core + bundled `flare-linux-x86_64` binary directly from [`EspenJD/Hy4-flash-EXL3-5.66bpw-FLARE`](https://huggingface.co/EspenJD/Hy4-flash-EXL3-5.66bpw-FLARE) (`--revision gb202-tp2`).
+
 ### 1. Install `hyperflare-recipes` and `exllamav3` (SM120 kernels)
 
 Requires Linux, Python 3.12, CUDA 12.8–13.x toolkit (`nvcc`), `uv`, and 2× 96 GiB SM120 GPUs with PCIe P2P (`iommu=off`, Resizable BAR):
